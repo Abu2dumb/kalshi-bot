@@ -11,11 +11,6 @@ import requests
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-try:
-    from scipy.stats import t as _t
-except Exception:
-    _t = None
-
 # ---------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------
@@ -51,16 +46,25 @@ DEFAULTS = {
     "daily_loss_cap": 3.0,
     # safety / model
     "pause_on_losses": True, "follow_kalshi": True, "never_against": 74,
-    "shrink": 70, "max_edge": 8, "tech_weight": 15, "proven_min": 40,
+    "shrink": 70, "max_edge": 8, "proven_min": 40, "auto_trust": True,
+    "max_spread": 5, "max_disagree": 25,
+    # three brains
+    "brains_needed": 2, "w_math": 50, "w_chart": 25, "w_flow": 25,
+    # scale-in
+    "max_entries": 2, "add_min_gain": 5,
+    # data sources
+    "src_kraken": True, "src_binance": True, "src_tv": True, "src_coinglass": True, "max_src_gap": 0.4,
     # exits
     "take_profit": 20, "stop_loss": -20, "force_close": 40,
     "flip_exit": 31, "profit_lock": 45, "min_hold": 20,
+    "trail_on": True, "trail_start": 10, "trail_back": 6,
     # assets / display
     "assets": ["BTC", "ETH", "SOL"], "show_tv": False,
     # discord
     "discord_on": True, "discord_webhook": "",
     "alert_buy": True, "alert_scalp": True, "alert_wait": True,
     "alert_hold": True, "alert_cash": True, "alert_cut": True, "hold_every": 180,
+    "ping_everyone": False, "ping_important_only": True,
 }
 
 # ---------------------------------------------------------------------
@@ -82,18 +86,23 @@ def _init_schema(c):
         ticker TEXT UNIQUE, asset TEXT,
         model_up REAL, adj_up REAL, mid REAL,
         side TEXT, cost REAL, edge REAL, would_trade INTEGER,
-        secs REAL, logged_at TEXT, result TEXT);
+        secs REAL, logged_at TEXT, result TEXT,
+        b_math REAL, b_chart REAL, b_flow REAL);
     CREATE TABLE IF NOT EXISTS blocked (ticker TEXT PRIMARY KEY, reason TEXT, at TEXT);
     CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS alerts (k TEXT PRIMARY KEY, at REAL);
     CREATE TABLE IF NOT EXISTS held (
         ticker TEXT PRIMARY KEY, asset TEXT, side TEXT, count INTEGER,
         entry REAL, mode TEXT, last_pnl REAL, last_cur REAL,
-        opened_at REAL, seen INTEGER, exit_reason TEXT, attempts INTEGER);
+        opened_at REAL, seen INTEGER, exit_reason TEXT, attempts INTEGER, peak REAL);
     CREATE TABLE IF NOT EXISTS snap (k TEXT PRIMARY KEY, v TEXT, at REAL);
     CREATE TABLE IF NOT EXISTS elog (
         id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL, src TEXT, msg TEXT);
     """)
+    for table, col in (("signals", "b_math"), ("signals", "b_chart"), ("signals", "b_flow"), ("held", "peak")):
+        have = [r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()]
+        if col not in have:
+            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} REAL")
     c.commit()
 
 
@@ -325,12 +334,39 @@ def cached(key, ttl, fn):
 
 
 def block_ticker(ticker, reason):
-    dbq("INSERT OR IGNORE INTO blocked (ticker, reason, at) VALUES (?,?,?)",
+    verb = "INSERT OR REPLACE" if reason == "closed" else "INSERT OR IGNORE"   # 'closed' always wins
+    dbq(f"{verb} INTO blocked (ticker, reason, at) VALUES (?,?,?)",
         (ticker, reason, datetime.now(timezone.utc).isoformat()), commit=True)
 
 
 def is_blocked(ticker):
     return bool(dbq("SELECT 1 FROM blocked WHERE ticker=?", (ticker,)))
+
+
+def entries_made(ticker):
+    return int(meta_get(f"ent|{ticker}", 0) or 0)
+
+
+def entry_block(ticker, S):
+    """Why this market can't be entered right now (None = allowed).
+    Closed markets are locked for good. A market we are in may get ONE more entry
+    (up to max_entries) only while the position is clearly winning, never to average down."""
+    rows = dbq("SELECT reason FROM blocked WHERE ticker=?", (ticker,))
+    if not rows:
+        return None
+    if rows[0][0] == "closed":
+        return "already closed this market (no buying back in)"
+    n = entries_made(ticker)
+    if n == 0:
+        return "you already hold this market"          # manual position: never add to it
+    if n >= int(S["max_entries"]):
+        return f"already entered {n}x (max {S['max_entries']} per market)"
+    h = dbq("SELECT seen, last_pnl FROM held WHERE ticker=?", (ticker,))
+    if not h or not h[0][0]:
+        return "waiting for the first order to fill"
+    if (h[0][1] or 0) < S["add_min_gain"] / 100.0:
+        return f"only adds to a position that is up {S['add_min_gain']}%+"
+    return None
 
 
 def should_alert(key, cooldown):
@@ -348,10 +384,11 @@ def fee_pc(p, n=1):
     return math.ceil(0.07 * n * p * (1 - p) * 100 - 1e-9) / 100.0 / n
 
 
-def cdf(x, df=5):
-    if _t is not None:
-        return float(_t.cdf(x * math.sqrt(df / (df - 2)), df))
-    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+def cdf(x):
+    """Student-t (5 degrees of freedom) rescaled to unit variance. Exact closed form, no scipy needed."""
+    th = math.atan(x * math.sqrt(5.0 / 3.0) / math.sqrt(5.0))
+    c = math.cos(th)
+    return 0.5 + (th + math.sin(th) * c * (1 + (2.0 / 3.0) * c * c)) / math.pi
 
 
 def ema(values, n):
@@ -554,51 +591,393 @@ def close_order(ticker, side, n, yb, ya, slip):
 
 
 # ---------------------------------------------------------------------
-# Coinbase prices
+# Market data. Prices: Coinbase + Kraken + Binance. Flow: Binance spot/futures (+ CoinGlass if you
+# have a key). Technical rating: TradingView's public scanner (unofficial, may stop working).
+# Every source is optional: a failing source is skipped and shown on the page, never fatal.
 # ---------------------------------------------------------------------
-def cb_candles(product, gran):
-    def f():
-        r = requests.get(f"https://api.exchange.coinbase.com/products/{product}/candles",
-                         params={"granularity": gran}, timeout=7)
-        r.raise_for_status()
-        return [x[4] for x in reversed(r.json()[:120])]
-    try:
-        return cached(("cb", product, gran), 25 if gran == 60 else 120, f)
-    except Exception as e:
-        elog(f"coinbase candles {product}", e)
-        return []
+KRAKEN = {"BTC": "XBTUSD", "ETH": "ETHUSD", "SOL": "SOLUSD", "XRP": "XRPUSD", "DOGE": "XDGUSD"}
+BINANCE = {"BTC": "BTCUSDT", "ETH": "ETHUSDT", "SOL": "SOLUSDT", "XRP": "XRPUSDT", "DOGE": "DOGEUSDT"}
+BINANCE_HOSTS = ["https://api.binance.com", "https://api.binance.us"]   # .com is blocked in the US
+UA = {"User-Agent": "Mozilla/5.0 (compatible; kalshi-bot)"}
+_bn_host = None
+_src_state = {}
+_prem = {}
 
 
-def cb_price(product):
-    def f():
-        r = requests.get(f"https://api.exchange.coinbase.com/products/{product}/ticker", timeout=5)
-        r.raise_for_status()
-        return float(r.json()["price"])
+def soft_ok(name):
+    _src_state.setdefault(name, {})["ok_at"] = time.time()
+
+
+def soft_fail(name, e):
+    st_ = _src_state.setdefault(name, {})
+    st_["err"], st_["err_at"] = str(e)[:140], time.time()
+    if time.time() - st_.get("logged", 0) > 600:           # log each source's trouble at most every 10 min
+        st_["logged"] = time.time()
+        elog(name, e)
+
+
+def http_json(url, params=None, headers=None, timeout=6, method="GET", body=None):
+    r = requests.request(method, url, params=params, headers=headers or UA, json=body, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def binance_get(path, params):
+    global _bn_host
+    order = ([_bn_host] if _bn_host else []) + [h for h in BINANCE_HOSTS if h != _bn_host]
+    last = None
+    for h in order:
+        try:
+            data = http_json(h + path, params)
+            _bn_host = h
+            return data
+        except Exception as e:
+            last = e
+    raise last
+
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def src_prices(asset, product, S):
+    """Latest price from each enabled exchange."""
+    out = {}
     try:
-        return cached(("px", product), 3, f)
+        out["Coinbase"] = cached(("px", "cb", asset), 4, lambda: float(
+            http_json(f"https://api.exchange.coinbase.com/products/{product}/ticker", timeout=5)["price"]))
+        soft_ok("Coinbase")
     except Exception as e:
-        elog(f"coinbase price {product}", e)
+        soft_fail("Coinbase", e)
+    if S.get("src_kraken") and asset in KRAKEN:
+        def kr():
+            r = http_json("https://api.kraken.com/0/public/Ticker", {"pair": KRAKEN[asset]}, timeout=5)["result"]
+            return float(list(r.values())[0]["c"][0])
+        try:
+            out["Kraken"] = cached(("px", "kr", asset), 4, kr)
+            soft_ok("Kraken")
+        except Exception as e:
+            soft_fail("Kraken", e)
+    if S.get("src_binance") and asset in BINANCE:
+        try:
+            out["Binance"] = cached(("px", "bn", asset), 4, lambda: float(
+                binance_get("/api/v3/ticker/price", {"symbol": BINANCE[asset]})["price"]))
+            soft_ok("Binance")
+        except Exception as e:
+            soft_fail("Binance", e)
+    return out
+
+
+def get_candles(asset, product, S):
+    """1-minute closes + volumes + start time of the newest candle. Coinbase first, Binance as backup."""
+    def cb():
+        r = http_json(f"https://api.exchange.coinbase.com/products/{product}/candles", {"granularity": 60}, timeout=7)
+        c = list(reversed(r[:120]))
+        return [x[4] for x in c], [x[5] for x in c], c[-1][0]
+    try:
+        return cached(("ohlc", "cb", asset), 20, cb)
+    except Exception as e:
+        soft_fail("Coinbase candles", e)
+    if S.get("src_binance") and asset in BINANCE:
+        def bn():
+            k = binance_get("/api/v3/klines", {"symbol": BINANCE[asset], "interval": "1m", "limit": 120})
+            return [float(x[4]) for x in k], [float(x[5]) for x in k], k[-1][0] / 1000.0
+        return cached(("ohlc", "bn", asset), 20, bn)
+    raise RuntimeError("no candle source available")
+
+
+def coinglass_funding(asset):
+    """Average perpetual funding rate across exchanges (needs a paid COINGLASS_API_KEY). Untested schema:
+    anything unexpected just disables this source."""
+    key = os.environ.get("COINGLASS_API_KEY", "")
+    if not key:
+        return None
+
+    def f():
+        j = http_json("https://open-api-v4.coinglass.com/api/futures/fundingRate/exchange-list",
+                      {"symbol": asset}, headers={"CG-API-KEY": key, "accept": "application/json"}, timeout=8)
+        vals = []
+
+        def walk(o):
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    if k == "funding_rate" and isinstance(v, (int, float)):
+                        vals.append(float(v))
+                    else:
+                        walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v)
+        walk(j.get("data"))
+        if not vals:
+            raise RuntimeError("no funding_rate in response: " + str(j)[:100])
+        return sum(vals) / len(vals) / 100.0              # CoinGlass reports percent; use a fraction
+    try:
+        v = cached(("cg", asset), 120, f)
+        soft_ok("CoinGlass")
+        return v
+    except Exception as e:
+        soft_fail("CoinGlass", e)
         return None
 
 
-def multi_tf_score(product):
-    tfs = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600}
-    weights = {"1m": 0.18, "5m": 0.32, "15m": 0.32, "1h": 0.18}
-    total, count = 0.0, 0
-    for name, gran in tfs.items():
-        closes = cb_candles(product, gran)
-        if len(closes) < 16:
-            continue
-        r = rsi(closes)
-        e9, e21 = ema(closes, 9)[-1], ema(closes, 21)[-1]
-        mom = (closes[-1] / closes[-3] - 1) if len(closes) > 3 else 0
-        score = 0
-        score += 0.42 if r > 56 else -0.42 if r < 44 else 0
-        score += 0.33 if e9 > e21 else -0.33
-        score += 0.25 if mom > 0.0012 else -0.25 if mom < -0.0012 else 0
-        total += score * weights[name]
-        count += 1
-    return total / count if count else 0.0
+def flow_data(asset, S):
+    """Order-flow style inputs. Any missing piece stays None."""
+    d = {"taker": None, "funding": None, "basis": None, "cg": None}
+    if S.get("src_binance") and asset in BINANCE:
+        try:
+            k = cached(("bnk", asset), 20, lambda: binance_get(
+                "/api/v3/klines", {"symbol": BINANCE[asset], "interval": "1m", "limit": 12}))
+            last5 = k[-6:-1]                                  # five finished candles
+            vol = sum(float(x[5]) for x in last5)
+            if vol > 0:
+                d["taker"] = sum(float(x[9]) for x in last5) / vol   # share of volume that was aggressive buying
+            soft_ok("Binance flow")
+        except Exception as e:
+            soft_fail("Binance flow", e)
+        try:
+            pi = cached(("bnf", asset), 60, lambda: http_json(
+                "https://fapi.binance.com/fapi/v1/premiumIndex", {"symbol": BINANCE[asset]}))
+            d["funding"] = float(pi["lastFundingRate"])
+            idx, mk = float(pi["indexPrice"]), float(pi["markPrice"])
+            if idx > 0:
+                d["basis"] = mk / idx - 1
+            soft_ok("Binance futures")
+        except Exception as e:
+            soft_fail("Binance futures", e)
+    if S.get("src_coinglass"):
+        d["cg"] = coinglass_funding(asset)
+    return d
+
+
+def tv_ratings(S, symbols):
+    """TradingView technical rating (-1 strong sell .. +1 strong buy) from its public scanner endpoint."""
+    if not S.get("src_tv") or not symbols:
+        return {}
+
+    def f():
+        body = {"symbols": {"tickers": list(symbols), "query": {"types": []}},
+                "columns": ["Recommend.All|1", "Recommend.All|5", "Recommend.All|15"]}
+        j = http_json("https://scanner.tradingview.com/crypto/scan", method="POST", body=body, timeout=8)
+        out = {}
+        for row in j.get("data", []):
+            vals = row.get("d") or []
+            if len(vals) == 3 and all(isinstance(v, (int, float)) for v in vals):
+                out[row["s"]] = 0.3 * vals[0] + 0.4 * vals[1] + 0.3 * vals[2]
+        if not out:
+            raise RuntimeError("TradingView returned no ratings")
+        return out
+    try:
+        v = cached(("tv", tuple(sorted(symbols))), 15, f)
+        soft_ok("TradingView")
+        return v
+    except Exception as e:
+        soft_fail("TradingView", e)
+        return {}
+
+
+def source_summary(S):
+    now, out = time.time(), {}
+    for name, st_ in _src_state.items():
+        ok, er = st_.get("ok_at", 0), st_.get("err_at", 0)
+        out[name] = {"ok": bool(ok) and now - ok < 120 and ok >= er - 1,
+                     "ago": (now - ok) if ok else None, "err": st_.get("err") if er > ok else None}
+    return out
+
+
+# ---------------------------------------------------------------------
+# Technicals + chart patterns (Brain 2 inputs)
+# ---------------------------------------------------------------------
+def technicals(closes):
+    if len(closes) < 30:
+        return {}, 50.0
+    e9, e21 = ema(closes, 9)[-1], ema(closes, 21)[-1]
+    macd = [a - b for a, b in zip(ema(closes, 12), ema(closes, 26))]
+    hist = macd[-1] - ema(macd, 9)[-1]
+    r = rsi(closes)
+    mom = closes[-1] / closes[-6] - 1
+    c5 = closes[::-1][::5][::-1]
+    htf = (1 if ema(c5, 9)[-1] > ema(c5, 21)[-1] else -1) if len(c5) >= 22 else 0
+    votes = {"EMA": 1 if e9 > e21 else -1, "RSI": 1 if r > 55 else -1 if r < 45 else 0,
+             "MACD": 1 if hist > 0 else -1, "MOM": 1 if mom > 0 else -1, "5M": htf}
+    return votes, r
+
+
+def vol_ratio(vols):
+    prev = vols[-22:-2]
+    m = sum(prev) / len(prev) if prev else 0
+    return vols[-2] / m if (m > 0 and len(vols) >= 3) else 1.0
+
+
+def _pivots(c, k=3):
+    hi, lo = [], []
+    for i in range(k, len(c) - k):
+        w = c[i - k:i + k + 1]
+        if c[i] == max(w) and c[i] != c[i - 1]:
+            hi.append((i, c[i]))
+        if c[i] == min(w) and c[i] != c[i - 1]:
+            lo.append((i, c[i]))
+    return hi, lo
+
+
+def _slope(p):
+    n = len(p)
+    mx = sum(x for x, _ in p) / n
+    my = sum(y for _, y in p) / n
+    d = sum((x - mx) ** 2 for x, _ in p) or 1
+    return sum((x - mx) * (y - my) for x, y in p) / d
+
+
+def _p(name, bias, conf, target=None, inv=None):
+    return dict(name=name, bias=bias, state="CONFIRMED" if conf else "FORMING",
+                adj=bias * (0.06 if conf else 0.025), target=target, inv=inv)
+
+
+NONE_PAT = dict(name="None", bias=0, state="", adj=0.0, target=None, inv=None)
+
+
+def _find(c):
+    w = c[-45:]
+    n = len(w)
+    last = w[-1]
+    rng = max(w) - min(w)
+    if n < 30 or rng <= 0 or rng / last < 0.0008:
+        return NONE_PAT
+    hi, lo = _pivots(w)
+    near = lambda i: n - 1 - i <= 15
+    if len(hi) >= 3 and near(hi[-1][0]):
+        (a, av), (b, bv), (d, dv) = hi[-3:]
+        if bv > av and bv > dv and abs(av - dv) <= 0.2 * rng:
+            neck = (min(w[a:b + 1]) + min(w[b:d + 1])) / 2
+            return _p("Head & Shoulders", -1, last < neck, neck - (bv - neck), dv)
+    if len(lo) >= 3 and near(lo[-1][0]):
+        (a, av), (b, bv), (d, dv) = lo[-3:]
+        if bv < av and bv < dv and abs(av - dv) <= 0.2 * rng:
+            neck = (max(w[a:b + 1]) + max(w[b:d + 1])) / 2
+            return _p("Inverse Head & Shoulders", 1, last > neck, neck + (neck - bv), dv)
+    if len(hi) >= 2 and near(hi[-1][0]):
+        (a, av), (d, dv) = hi[-2:]
+        tr = min(w[a:d + 1])
+        if d - a >= 5 and abs(av - dv) <= 0.12 * rng and min(av, dv) - tr >= 0.25 * rng:
+            return _p("Double Top (M)", -1, last < tr, tr - (min(av, dv) - tr), max(av, dv))
+    if len(lo) >= 2 and near(lo[-1][0]):
+        (a, av), (d, dv) = lo[-2:]
+        pk = max(w[a:d + 1])
+        if d - a >= 5 and abs(av - dv) <= 0.12 * rng and pk - max(av, dv) >= 0.25 * rng:
+            return _p("Double Bottom (W)", 1, last > pk, pk + (pk - max(av, dv)), min(av, dv))
+    fl, po = w[-11:-1], w[-26:-11]
+    pm, fr = po[-1] - po[0], max(fl) - min(fl)
+    if abs(pm) / po[0] >= 0.0015 and fr <= 0.5 * abs(pm):
+        if pm > 0 and fl[-1] - fl[0] <= 0.15 * pm:
+            return _p("Bull Flag", 1, last > max(fl), max(fl) + pm, min(fl))
+        if pm < 0 and fl[-1] - fl[0] >= 0.15 * pm:
+            return _p("Bear Flag", -1, last < min(fl), min(fl) + pm, max(fl))
+    if len(hi) >= 2 and len(lo) >= 2:
+        H, L = hi[-3:], lo[-3:]
+        fh, fl_ = _slope(H) * n / rng, _slope(L) * n / rng
+        up_ = H[-1][1] + _slope(H) * (n - 1 - H[-1][0])
+        dn_ = L[-1][1] + _slope(L) * (n - 1 - L[-1][0])
+        ht = max(v for _, v in H) - min(v for _, v in L)
+        flat = lambda f: abs(f) <= 0.2
+        if flat(fh) and fl_ > 0.2:
+            name, b = "Ascending Triangle", 1
+        elif fh < -0.2 and flat(fl_):
+            name, b = "Descending Triangle", -1
+        elif fh < -0.2 and fl_ > 0.2:
+            name, b = "Symmetrical Triangle", 0
+        elif fh > 0.2 and fl_ > fh:
+            name, b = "Rising Wedge", -1
+        elif fl_ < -0.2 and fh < fl_:
+            name, b = "Falling Wedge", 1
+        elif flat(fh) and flat(fl_):
+            name, b = "Rectangle", 0
+        else:
+            return NONE_PAT
+        if last > up_:
+            return _p(name + " breakout", 1, True, up_ + ht, dn_)
+        if last < dn_:
+            return _p(name + " breakdown", -1, True, dn_ - ht, up_)
+        return _p(name, b, False, up_ + ht if b > 0 else dn_ - ht if b < 0 else None,
+                  dn_ if b > 0 else up_ if b < 0 else None)
+    return NONE_PAT
+
+
+def find_pattern(c):
+    try:
+        return _find(c)
+    except Exception:
+        return NONE_PAT
+
+
+# ---------------------------------------------------------------------
+# The three brains
+#   1 MATH : distance to target, volatility, time left, 60-second settlement averaging
+#   2 CHART: EMA/RSI/MACD/momentum votes, chart patterns (volume-checked), TradingView rating
+#   3 FLOW : Binance taker buying, Binance-vs-others price lead, funding/basis (+CoinGlass funding)
+# ---------------------------------------------------------------------
+def brain_chart(votes, pat, vr, tv):
+    s = (sum(votes.values()) / len(votes)) if votes else 0.0
+    adj = pat["adj"]
+    if pat["state"] == "CONFIRMED":
+        adj *= 1.3 if vr >= 1.3 else 0.5 if vr < 0.8 else 1.0
+    score = 0.7 * s + 0.3 * tv if tv is not None else s
+    return clamp(0.5 + 0.22 * score + adj, 0.03, 0.97)
+
+
+def bn_lead_bps(asset, px):
+    """How far Binance is above/below the other exchanges, relative to its own recent average."""
+    others = [v for k, v in px.items() if k != "Binance"]
+    if "Binance" not in px or not others:
+        return None
+    ref = sum(others) / len(others)
+    cur = (px["Binance"] / ref - 1) * 1e4
+    h = _prem.setdefault(asset, [])
+    base = sum(h) / len(h) if len(h) >= 10 else None
+    h.append(cur)
+    del h[:-120]
+    return None if base is None else cur - base
+
+
+def brain_flow(f, lead):
+    sc, n = 0.0, 0
+    if f["taker"] is not None:
+        sc += clamp((f["taker"] - 0.5) * 6, -1, 1) * 0.45
+        n += 1
+    if lead is not None:
+        sc += clamp(lead / 8.0, -1, 1) * 0.30
+        n += 1
+    fr = f["funding"] if f["funding"] is not None else f["cg"]
+    if fr is not None:
+        sc += clamp(-fr / 0.0005, -1, 1) * 0.15          # very positive funding = crowded longs: fade
+        n += 1
+    if f["basis"] is not None:
+        sc += clamp(f["basis"] / 0.001, -1, 1) * 0.10
+        n += 1
+    return None if n == 0 else clamp(0.5 + 0.12 * sc, 0.35, 0.65)
+
+
+def vote_of(p):
+    return 0 if p is None else (1 if p >= 0.53 else -1 if p <= 0.47 else 0)
+
+
+def next_window(c, nm, secs):
+    """Display-only lean for the NEXT 15-minute window. Not used for trading."""
+    try:
+        r = rsi(c)
+        e9, e21 = ema(c, 9)[-1], ema(c, 21)[-1]
+        macd = [a - b for a, b in zip(ema(c, 12), ema(c, 26))]
+        sg = ema(macd, 9)
+        parts = {"Trend": 1 if e9 > e21 else -1, "15m": 1 if c[-1] > c[-16] else -1,
+                 "5m": 1 if c[-1] > c[-6] else -1,
+                 "MACD": 1 if (macd[-1] - sg[-1]) > (macd[-6] - sg[-6]) else -1}
+        fade = -1 if r > 75 else 1 if r < 25 else 0
+        score = clamp((sum(parts.values()) + 2 * fade) / 6, -1, 1)
+        a = abs(score)
+        label = "NEUTRAL" if a < 0.15 else "STRONGER LEAN" if a >= 0.7 else "LEAN" if a >= 0.4 else "WEAK LEAN"
+        return dict(p=0.5 + 0.08 * score, label=label, parts=parts, fade=fade, neutral=a < 0.15,
+                    k=nm, listed=nm is not None, opens=secs)
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------
@@ -629,42 +1008,92 @@ def daily_pnl_usd():
     return float(rows[0][0] or 0.0)
 
 
-def analyse(asset, S):
-    series, product, _tv = ASSETS[asset]
-    m = get_open_market(series)
-    if not m:
-        return {"asset": asset, "err": "No open market"}
+_hist = {}
 
-    strike = float(m["floor_strike"])
-    ticker = m["ticker"]
-    close_ts = parse_ts(m["close_time"])
-    closes = cb_candles(product, 60)
-    spot = cb_price(product) or (closes[-1] if closes else None)
-    if not spot:
-        return {"asset": asset, "err": "No price"}
+
+def get_open_markets(series):
+    """Open markets for a series, soonest-closing first (cached a few seconds)."""
+    def f():
+        ms = kget("/markets", {"series_ticker": series, "status": "open", "limit": 20}).get("markets", [])
+        now = time.time()
+        return sorted([m for m in ms if parse_ts(m["close_time"]) > now], key=lambda m: m["close_time"])
+    return cached(("mks", series), 4, f)
+
+
+def skill_scores():
+    """(model error, Kalshi error, n) over settled signals, or None if there are none."""
+    rows = dbq("SELECT model_up, mid, result FROM signals WHERE result IS NOT NULL")
+    n = len(rows)
+    if n == 0:
+        return None
+    bm = sum((r[0] - (1.0 if r[2] == "yes" else 0.0)) ** 2 for r in rows) / n
+    bk = sum((r[1] - (1.0 if r[2] == "yes" else 0.0)) ** 2 for r in rows) / n
+    return bm, bk, n
+
+
+def analyse(asset, S, tv=None):
+    series, product, tvsym = ASSETS[asset]
+    mkts = get_open_markets(series)
+    if not mkts:
+        return {"asset": asset, "err": "No open market right now"}
+    m = mkts[0]
+    if m.get("floor_strike") is None:
+        return {"asset": asset, "err": "Market has no target price"}
+    strike, ticker, close_ts = float(m["floor_strike"]), m["ticker"], parse_ts(m["close_time"])
+
+    try:
+        allc, vols, last_ts = get_candles(asset, product, S)
+    except Exception as e:
+        return {"asset": asset, "err": f"Price history unavailable: {str(e)[:60]}"}
+    now = time.time()
+    if now - last_ts > 180:
+        return {"asset": asset, "err": "Price data is stale. Waiting for fresh candles."}
+    px = src_prices(asset, product, S)
+    if not px:
+        return {"asset": asset, "err": "No exchange price available"}
+    vals = sorted(px.values())
+    spot = vals[len(vals) // 2] if len(vals) % 2 else (vals[len(vals) // 2 - 1] + vals[len(vals) // 2]) / 2
+    if len(vals) >= 2 and (vals[-1] / vals[0] - 1) * 100 > S["max_src_gap"]:
+        return {"asset": asset, "err": f"Exchanges disagree by more than {S['max_src_gap']}%. No calls until they agree."}
+    closed = allc[:-1]
+    if len(closed) < 30:
+        return {"asset": asset, "err": "Not enough price history yet"}
+    pct = (spot / strike - 1) * 100
+    if abs(pct) > 2.5:
+        return {"asset": asset, "err": f"Data mismatch: price is {pct:+.1f}% from Kalshi's target. No calls until they match."}
 
     tb = _ticks.setdefault(asset, [])
-    tb.append((time.time(), spot))
+    tb.append((now, spot))
     del tb[:-450]
+    secs = max(close_ts - now, 1)
 
-    secs = max(close_ts - time.time(), 1)
-    sig = sigma_ps(closes)
+    # ---- the three brains ----
+    sig = sigma_ps(closed)
     mu, vf = settle_stat(spot, secs, tb, close_ts)
     z = math.log(mu / strike) / math.sqrt(sig * sig * vf + 0.00018 ** 2)
-    p_stat = cdf(z)
+    votes, rsi_v = technicals(closed)
+    pat, vr = find_pattern(closed), vol_ratio(vols)
+    fd = flow_data(asset, S)
+    brains = {"math": cdf(z),
+              "chart": brain_chart(votes, pat, vr, (tv or {}).get(tvsym)),
+              "flow": brain_flow(fd, bn_lead_bps(asset, px))}
+    wts = {"math": S["w_math"], "chart": S["w_chart"], "flow": S["w_flow"]}
+    avail = {k: v for k, v in brains.items() if v is not None and wts[k] > 0}
+    tot = sum(wts[k] for k in avail)
+    up = sum(wts[k] * v for k, v in avail.items()) / tot if tot > 0 else brains["math"]
+    up = clamp(up, 0.035, 0.965)
 
-    tw = S["tech_weight"] / 100.0
-    p_tech = 0.5 + multi_tf_score(product) * 0.41
-    up = max(0.035, min(0.965, (1 - tw) * p_stat + tw * p_tech))
-
+    # ---- blend with Kalshi's own price ----
     ya, yb = dollars(m, "yes_ask"), dollars(m, "yes_bid")
     if ya is not None and yb is not None:
         mid = (ya + yb) / 2
     else:
         mid = ya if ya is not None else (yb if yb is not None else 0.5)
-
-    shrink = S["shrink"] / 100.0
-    adj = (1 - shrink) * up + shrink * mid
+    model_w = 1 - S["shrink"] / 100.0
+    sk = skill_scores()
+    if S["auto_trust"] and sk and sk[2] >= S["proven_min"]:
+        model_w = clamp(0.5 + 10 * (sk[1] - sk[0]), 0.2, 0.8)   # trust the model more only if it has earned it
+    adj = model_w * up + (1 - model_w) * mid
 
     cost_yes = ya if ya is not None else mid
     cost_no = (1 - yb) if yb is not None else (1 - mid)
@@ -674,7 +1103,9 @@ def analyse(asset, S):
     best = max(edge_yes, edge_no)
     side = "yes" if edge_yes > edge_no else "no"
     cost = cost_yes if side == "yes" else cost_no
+    ds = 1 if side == "yes" else -1
 
+    # ---- gates ----
     why = []
     min_secs = max(S["min_secs_left"], S["force_close"] + 15)
     if best < S["min_edge"] / 100.0:
@@ -687,6 +1118,17 @@ def analyse(asset, S):
         why.append("too early in the window")
     if cost < MIN_PRICE:
         why.append("price too low (lottery ticket)")
+    spread = (ya - yb) if (ya is not None and yb is not None) else 1.0
+    if spread > S["max_spread"] / 100.0:
+        why.append(f"spread {spread * 100:.0f}% is too wide for a clean fill")
+    if abs(up - mid) > S["max_disagree"] / 100.0:
+        why.append(f"model and Kalshi disagree by {abs(up - mid) * 100:.0f}%: staying out")
+
+    bvotes = {k: vote_of(v) for k, v in brains.items()}
+    need = min(int(S["brains_needed"]), len(avail))
+    agree_n = sum(1 for k in avail if bvotes[k] == ds)
+    if len(avail) and agree_n < need:
+        why.append(f"only {agree_n} of {len(avail)} brains agree (need {need})")
 
     mode = None
     if cost <= S["safe_max_price"] / 100.0:
@@ -697,24 +1139,72 @@ def analyse(asset, S):
         why.append("price above SAFE max" + ("" if S["scalp_on"] else " (scalps off)"))
 
     favored = "yes" if mid >= 0.5 else "no"
-    conf = max(mid, 1 - mid)
-    if side != favored and conf >= S["never_against"] / 100.0:
-        why.append(f"Kalshi is {conf * 100:.0f}% sure the other way")
+    conf_k = max(mid, 1 - mid)
+    if side != favored and conf_k >= S["never_against"] / 100.0:
+        why.append(f"Kalshi is {conf_k * 100:.0f}% sure the other way")
     proven, n_settled = bot_proven(S)
     if S["follow_kalshi"] and not proven and side != favored:
         why.append(f"bot unproven ({n_settled}/{S['proven_min']} settled), only trading with Kalshi")
-    if is_blocked(ticker):
-        why.append("already traded or closed this market")
+    blk = entry_block(ticker, S)
+    if blk:
+        why.append(blk)
     if S["pause_on_losses"] and losing_streak():
         why.append("paused after 3 losses in a row")
     if daily_pnl_usd() <= -abs(S["daily_loss_cap"]):
         why.append("daily loss cap reached")
 
+    should_trade = (not why) and mode is not None
+    ps = adj if side == "yes" else 1 - adj
+    if should_trade and mode == "SAFE":
+        plan = (f"Buy {side.upper()} up to {(ps - S['min_edge'] / 100.0 - fee_pc(ps, n_est)) * 100:.0f}% · "
+                f"cash out at +{S['take_profit']}% · cut losses at {S['stop_loss']}%")
+    elif should_trade:
+        plan = f"Scalp · sell at {(cost + S['scalp_tp'] / 100) * 100:.0f}% · cut at {(cost - S['scalp_sl'] / 100) * 100:.0f}%"
+    elif why:
+        plan = why[0]
+        if abs(z) >= 0.8 and cost > S["safe_max_price"] / 100.0:
+            lvl = strike * math.exp(ds * 0.6 * sig * math.sqrt(vf))
+            plan = (f"Trend is {side.upper()} but it costs {cost * 100:.0f}%. Wait for a pullback toward "
+                    f"${lvl:,.4f} (target ${strike:,.4f}) or a price of {S['safe_max_price']}% or less.")
+    else:
+        plan = "Setup isn't strong enough yet."
+
+    conf = clamp(abs(adj - 0.5) * 100 + (agree_n / max(len(avail), 1)) * 40, 0, 100)
+    if why:
+        conf = min(conf, 45)
+
+    h = _hist.setdefault(ticker, [])
+    mn = int(now // 60)
+    if not h or h[-1][0] != mn:
+        h.append([mn, adj])
+    else:
+        h[-1][1] = adj
+    del h[:-15]
+    if len(_hist) > 40:
+        for k in list(_hist)[:-20]:
+            _hist.pop(k, None)
+
+    nxt = None
+    if len(allc) >= 30:
+        nm = mkts[1] if len(mkts) > 1 else None
+        nk = None
+        if nm:
+            nyb, nya = dollars(nm, "yes_bid"), dollars(nm, "yes_ask")
+            nk = (nyb + nya) / 2 if (nyb is not None and nya is not None) else None
+        nxt = next_window(allc, nk, secs)
+
+    srcs = list(px) + [k for k, v in (("Binance flow", fd["taker"]), ("Binance futures", fd["funding"]),
+                                      ("CoinGlass", fd["cg"]), ("TradingView", (tv or {}).get(tvsym)))
+                       if v is not None]
     return {
         "asset": asset, "ticker": ticker, "spot": spot, "strike": strike, "close_ts": close_ts,
-        "secs": secs, "up": up, "adj": adj, "mid": mid, "edge": best, "side": side,
-        "cost": cost, "mode": mode, "why": why,
-        "should_trade": (not why) and mode is not None, "yes_ask": ya, "yes_bid": yb,
+        "secs": secs, "pct": pct, "chg5": (spot / allc[-6] - 1) * 100,
+        "up": up, "adj": adj, "mid": mid, "edge": best, "side": side, "cost": cost, "mode": mode,
+        "why": why, "should_trade": should_trade, "yes_ask": ya, "yes_bid": yb, "plan": plan,
+        "brains": brains, "bvotes": bvotes, "agree_n": agree_n, "avail_n": len(avail), "need": need,
+        "votes": votes, "rsi": rsi_v, "vr": vr, "pat": pat, "nxt": nxt, "conf": conf, "z": z,
+        "closes": allc[-15:], "hist": [x[1] for x in h], "srcs": srcs,
+        "model_w": model_w,
     }
 
 
@@ -743,12 +1233,17 @@ def webhook_url(S):
     return (os.environ.get("DISCORD_WEBHOOK_URL") or S.get("discord_webhook") or "").strip()
 
 
-def send_discord(S, text):
+def send_discord(S, text, important=False):
+    """important=True for BUY / SCALP / CASH OUT / CUT LOSSES / failures. @everyone is only added when the
+    toggle is on (and, if 'important only' is on, only for important alerts)."""
     url = webhook_url(S)
     if not url or not S.get("discord_on", True):
         return False
+    ping = bool(S.get("ping_everyone")) and (important or not S.get("ping_important_only", True))
     try:
-        r = requests.post(url, json={"content": text[:1900], "username": "Kalshi Bot"}, timeout=6)
+        r = requests.post(url, json={"content": ("@everyone " + text)[:1900] if ping else text[:1900],
+                                     "username": "Kalshi Bot",
+                                     "allowed_mentions": {"parse": ["everyone"] if ping else []}}, timeout=6)
         if r.status_code not in (200, 204):
             elog("discord", f"{r.status_code}: {r.text[:120]}")
             return False
@@ -762,9 +1257,11 @@ def side_label(side):
     return "YES (price UP)" if side == "yes" else "NO (price DOWN)"
 
 
-def msg_buy(S, d, n):
+def msg_buy(S, d, n, add=False):
     auto = S["auto_trade"]
-    return (f"🟢 **BUY {side_label(d['side'])} · {d['asset']}** at **{d['cost'] * 100:.0f}%**\n"
+    head = "➕ **ADD to winner:" if add else "🟢 **BUY"
+    return (f"{head} {side_label(d['side'])} · {d['asset']}** at **{d['cost'] * 100:.0f}%**\n"
+            f"🧠 Brains: {d.get('agree_n', '?')}/{d.get('avail_n', '?')} agree\n"
             f"Model {d['adj'] * 100:.0f}% vs Kalshi {d['mid'] * 100:.0f}% · edge {d['edge'] * 100:.1f}% · "
             f"{fmt_secs(d['secs'])} left\n"
             f"Suggested size: {n} contract(s) (~${n * d['cost']:.2f})\n"
@@ -792,11 +1289,12 @@ REASONS = {
     "TIME": "market is about to close", "SL": "stop-loss hit",
     "FLIP": "model flipped against your side", "SCALP-TP": "scalp target hit",
     "SCALP-SL": "scalp stop hit",
+    "TRAIL": "trailing stop: price fell back from its high, lock the gain",
 }
 
 
 def exit_kind(status, pnl):
-    if status in ("TP", "LOCK", "SCALP-TP"):
+    if status in ("TP", "LOCK", "SCALP-TP", "TRAIL"):
         return "CASH"
     if status in ("SL", "FLIP", "SCALP-SL"):
         return "CUT"
@@ -813,7 +1311,10 @@ def msg_exit(S, kind, pos):
 
 
 def msg_hold(S, pos):
-    wc = f" · win chance {pos['my_prob'] * 100:.0f}%" if pos.get("my_prob") is not None else ""
+    wc = ""
+    if pos.get("my_prob") is not None:
+        flip = (1 - pos["my_prob"]) * 100
+        wc = f" · win chance {pos['my_prob'] * 100:.0f}% · flip chance {flip:.0f}%" + (" ⚠️ watch closely" if flip >= 30 else "")
     ent = f" (bought at {pos['entry'] * 100:.0f}%)" if pos.get("entry") else ""
     return (f"✋ **HOLD {pos['side'].upper()} · {pos['asset']}**: {pos['pnl'] * 100:+.1f}% "
             f"at {pos['current'] * 100:.0f}%{ent}{wc} · {fmt_secs(pos['secs_left'])} left")
@@ -823,7 +1324,7 @@ def msg_hold(S, pos):
 # Positions: exits, alerts, locks, trade log
 # ---------------------------------------------------------------------
 HELD_COLS = ["ticker", "asset", "side", "count", "entry", "mode", "last_pnl", "last_cur",
-             "opened_at", "seen", "exit_reason", "attempts"]
+             "opened_at", "seen", "exit_reason", "attempts", "peak"]
 
 
 def held_rows():
@@ -858,6 +1359,10 @@ def decide_exit(S, pos, secs_left, mode, held_for, my_prob):
         return None
     if pnl >= S["take_profit"] / 100.0:
         return "TP"
+    if (S.get("trail_on") and pos.get("peak") is not None
+            and pos["peak"] >= pos["entry"] + S["trail_start"] / 100.0
+            and pos["peak"] - pos["current"] >= S["trail_back"] / 100.0):
+        return "TRAIL"
     if pnl <= S["stop_loss"] / 100.0:
         return "SL"
     if my_prob is not None and held_for >= S["min_hold"]:
@@ -902,9 +1407,11 @@ def handle_positions(S, positions, A):
         if d and d.get("ticker") == t:
             my_prob = d["up"] if side == "yes" else 1 - d["up"]
 
+        peak = max((row["peak"] if row and row["peak"] else current), current)
         pos = {"ticker": t, "asset": asset, "side": side, "count": n, "entry": entry,
                "current": current, "pnl": pnl, "diff": diff, "my_prob": my_prob,
-               "secs_left": secs_left, "mode": mode, "status": None}
+               "flip": (1 - my_prob) if my_prob is not None else None,
+               "secs_left": secs_left, "mode": mode, "status": None, "peak": peak}
         status = decide_exit(S, pos, secs_left, mode, now - opened, my_prob)
         pos["status"] = status
 
@@ -917,16 +1424,16 @@ def handle_positions(S, positions, A):
                 elog(f"close {t}", e)
                 if should_alert(f"{t}|CLOSEFAIL", 120):
                     send_discord(S, f"⚠️ Auto-sell FAILED on `{t}`: {str(e)[:150]}. "
-                                    "Sell it yourself on Kalshi.")
+                                    "Sell it yourself on Kalshi.", important=True)
 
         upsert_held({"ticker": t, "asset": asset, "side": side, "count": n, "entry": entry or 0.0,
                      "mode": mode, "last_pnl": pnl, "last_cur": current, "opened_at": opened,
-                     "seen": 1, "exit_reason": status, "attempts": attempts})
+                     "seen": 1, "exit_reason": status, "attempts": attempts, "peak": peak})
 
         if status:
             kind = exit_kind(status, pnl)
             if S["alert_cash" if kind == "CASH" else "alert_cut"] and should_alert(f"{t}|{kind}", 90):
-                send_discord(S, msg_exit(S, kind, pos))
+                send_discord(S, msg_exit(S, kind, pos), important=True)
         elif S["alert_hold"] and should_alert(f"{t}|HOLD", S["hold_every"]):
             send_discord(S, msg_hold(S, pos))
         snap_positions.append(pos)
@@ -940,7 +1447,8 @@ def handle_positions(S, positions, A):
                 dbq("DELETE FROM held WHERE ticker=?", (t,), commit=True)
                 elog("entry", f"{t}: order did not fill")
                 if S["alert_buy"]:
-                    send_discord(S, f"⚠️ The buy on `{t}` did not fill (price moved). No position was opened.")
+                    send_discord(S, f"⚠️ The buy on `{t}` did not fill (price moved). No position was opened.",
+                                 important=True)
             continue
         entry = row["entry"] or 0.0
         try:
@@ -972,10 +1480,12 @@ def handle_positions(S, positions, A):
 # Signals log
 # ---------------------------------------------------------------------
 def log_signal(d):
-    dbq("INSERT OR IGNORE INTO signals (ticker, asset, model_up, adj_up, mid, side, cost, edge, would_trade, secs, logged_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+    b = d.get("brains") or {}
+    dbq("INSERT OR IGNORE INTO signals (ticker, asset, model_up, adj_up, mid, side, cost, edge, would_trade, secs, "
+        "logged_at, b_math, b_chart, b_flow) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (d["ticker"], d["asset"], d["up"], d["adj"], d["mid"], d["side"], d["cost"],
-         d["edge"], int(d["should_trade"]), d["secs"], datetime.now(timezone.utc).isoformat()),
+         d["edge"], int(d["should_trade"]), d["secs"], datetime.now(timezone.utc).isoformat(),
+         b.get("math"), b.get("chart"), b.get("flow")),
         commit=True)
 
 
@@ -1007,18 +1517,35 @@ def try_enter(S, d, bal):
     if n <= 0 or (bal or 0) < 2:
         return 0.0
     t = d["ticker"]
-    block_ticker(t, "entered")                       # one attempt per market, win or lose
+    n_prev = entries_made(t)
+    block_ticker(t, "entered")
+    meta_set(f"ent|{t}", n_prev + 1)                 # each slot is tried once, even if the order fails
     try:
         enter_order(t, d["side"], n, d["yes_ask"], d["yes_bid"])
     except Exception as e:
         elog(f"entry {t}", e)
         if S["alert_buy"]:
-            send_discord(S, f"⚠️ Buy failed on `{t}`: {str(e)[:150]}")
+            send_discord(S, f"⚠️ Buy failed on `{t}`: {str(e)[:150]}", important=True)
         return 0.0
-    upsert_held({"ticker": t, "asset": d["asset"], "side": d["side"], "count": n, "entry": d["cost"],
-                 "mode": d["mode"], "last_pnl": 0.0, "last_cur": d["cost"], "opened_at": time.time(),
-                 "seen": 0, "exit_reason": None, "attempts": 0})
+    if n_prev == 0:                                  # brand-new position: start tracking it
+        upsert_held({"ticker": t, "asset": d["asset"], "side": d["side"], "count": n, "entry": d["cost"],
+                     "mode": d["mode"], "last_pnl": 0.0, "last_cur": d["cost"], "opened_at": time.time(),
+                     "seen": 0, "exit_reason": None, "attempts": 0, "peak": d["cost"]})
     return n * d["cost"]                             # cash committed, so later assets see less balance
+
+
+def prune_old():
+    """Keep the database (and its Upstash backup) small."""
+    cut = lambda days: (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    dbq("DELETE FROM signals WHERE logged_at < ?", (cut(30),), commit=True)
+    old = [r[0] for r in dbq("SELECT ticker FROM blocked WHERE at < ?", (cut(3),))]
+    for t in old:
+        dbq("DELETE FROM meta WHERE k=?", (f"ent|{t}",))
+    dbq("DELETE FROM blocked WHERE at < ?", (cut(3),))
+    dbq("DELETE FROM alerts WHERE at < ?", (time.time() - 3 * 86400,), commit=True)
+
+
+_last_prune = 0.0
 
 
 def engine_tick():
@@ -1031,9 +1558,10 @@ def engine_tick():
         bal = float(meta_get("balance", 0) or 0)
 
     A = {}
+    tv = tv_ratings(S, [ASSETS[a][2] for a in S["assets"]])
     for asset in S["assets"]:
         try:
-            d = analyse(asset, S)
+            d = analyse(asset, S, tv)
         except Exception as e:
             elog(f"analyse {asset}", e)
             continue
@@ -1061,22 +1589,32 @@ def engine_tick():
             continue
         t = d["ticker"]
         try:
-            if is_blocked(t):
-                continue                              # we hold or already traded this market
+            if entry_block(t, S):
+                continue                              # closed, held, or out of entries for this market
             if d["should_trade"]:
                 n, _ = size_for(S, d, bal)
+                n_prev = entries_made(t)
                 kind = "SCALP" if d["mode"] == "SCALP" else "BUY"
-                if S["alert_scalp" if kind == "SCALP" else "alert_buy"] and should_alert(f"{t}|{kind}", 10 ** 9):
-                    send_discord(S, msg_scalp(S, d, n) if kind == "SCALP" else msg_buy(S, d, n))
+                if S["alert_scalp" if kind == "SCALP" else "alert_buy"] and should_alert(f"{t}|{kind}{n_prev}", 10 ** 9):
+                    send_discord(S, msg_scalp(S, d, n) if kind == "SCALP" else msg_buy(S, d, n, add=n_prev > 0),
+                                 important=True)
                 if S["auto_trade"]:
                     bal -= try_enter(S, d, bal)
-            elif LOG_WINDOW[0] < d["secs"] < LOG_WINDOW[1] and S["alert_wait"] \
+            elif LOG_WINDOW[0] < d["secs"] < LOG_WINDOW[1] and S["alert_wait"] and not is_blocked(t) \
                     and should_alert(f"{t}|WAIT", 10 ** 9):
                 send_discord(S, msg_wait(S, d))
         except Exception as e:
             elog(f"entry/alerts {asset}", e)
 
     resolve_signals()
+    put_snap("sources", source_summary(S))
+    global _last_prune
+    if time.time() - _last_prune > 3600:
+        _last_prune = time.time()
+        try:
+            prune_old()
+        except Exception as e:
+            elog("prune", e)
     meta_set("last_tick", time.time())
 
 
@@ -1087,6 +1625,11 @@ def worker_loop():
     if not claim_engine():
         return                                      # lost a start-up race
     meta_set("engine_started", time.time())
+    try:
+        boots = json.loads(meta_get("boots", "[]") or "[]")
+    except Exception:
+        boots = []
+    meta_set("boots", json.dumps((boots + [time.time()])[-30:]))
     while True:
         t0 = time.time()
         if not claim_engine():
@@ -1118,10 +1661,58 @@ if __name__ == "__main__" and os.environ.get("RUN_ENGINE_ONLY") == "1":
     engine_forever()
 
 # ===== UI =====
+import html as _html
 import streamlit as st
 import streamlit.components.v1 as components
 
-st.set_page_config(page_title="Kalshi Full Auto Bot", page_icon="⚡", layout="wide")
+st.set_page_config(page_title="Kalshi 15-Min Desk", page_icon="⚡", layout="wide")
+st.markdown("""<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=JetBrains+Mono:wght@500;700&display=swap');
+#MainMenu, footer {visibility:hidden}
+.stApp {background:radial-gradient(1200px 600px at 10% -10%,#16223b 0%,#0a0e17 55%);font-family:'Inter',sans-serif}
+.block-container {padding-top:1.2rem;max-width:1500px}
+.top {display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
+.title {font-size:1.7rem;font-weight:800;color:#e8eefc}
+.sub {color:#7d8aa5;font-size:.85rem}.live {color:#22c55e;font-weight:700;font-size:.8rem;text-align:right}
+.alert {background:linear-gradient(90deg,#14532d,#166534);border:1px solid #22c55e;color:#bbf7d0;border-radius:12px;padding:12px 16px;font-weight:800;margin-bottom:14px}
+.alert.red {background:linear-gradient(90deg,#4a1220,#661a2c);border-color:#ef4444;color:#fecaca}
+.stats {display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:18px}
+.stat {background:#101728;border:1px solid #1f2a40;border-radius:14px;padding:14px 18px}
+.stat .l {color:#7d8aa5;font-size:.72rem;text-transform:uppercase;letter-spacing:.08em}
+.stat .v {color:#e8eefc;font-size:1.5rem;font-weight:800;font-family:'JetBrains Mono',monospace}
+.stat .s {color:#5b6885;font-size:.7rem}
+.card {background:linear-gradient(160deg,#131a29,#0d1320);border:1px solid #1f2a40;border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.hdr {display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+.sym {font-size:1.25rem;font-weight:800;color:#e8eefc}.nm {color:#7d8aa5;font-size:.8rem;margin-left:8px}
+.pill {background:#1a2338;color:#9fb0d0;border-radius:999px;padding:3px 10px;font-size:.75rem;font-family:'JetBrains Mono',monospace}
+.banner {border-radius:12px;padding:12px;text-align:center;font-weight:800;font-size:1.05rem}
+.plan {text-align:center;color:#9fb0d0;font-size:.75rem;margin-top:6px;line-height:1.4}
+.yes {background:linear-gradient(90deg,#0b3d2a,#0f5a3b);color:#4ade80;border:1px solid #166534}
+.no {background:linear-gradient(90deg,#4a1220,#661a2c);color:#fb7185;border:1px solid #9f1239}
+.scalp {background:linear-gradient(90deg,#2e1065,#4c1d95);color:#c4b5fd;border:1px solid #7c3aed}
+.none {background:#161d2e;color:#7d8aa5;border:1px solid #232f48}
+.price {font-family:'JetBrains Mono',monospace;font-size:1.8rem;font-weight:700;color:#e8eefc;margin-top:12px}
+.up {color:#22c55e;font-weight:700}.dn {color:#ef4444;font-weight:700}.gold {color:#f5c542;font-weight:700}
+.grid {display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}
+.k {color:#7d8aa5;font-size:.7rem;text-transform:uppercase;letter-spacing:.08em}
+.val {font-family:'JetBrains Mono',monospace;font-size:1.0rem;color:#e8eefc;font-weight:600}
+.bl {color:#7d8aa5;font-size:.7rem;margin:12px 0 4px;text-transform:uppercase;letter-spacing:.08em;display:flex;justify-content:space-between}
+.tug {position:relative;display:flex;height:32px;border-radius:9px;overflow:hidden;font-family:'JetBrains Mono',monospace;font-weight:700;font-size:.8rem}
+.tu {background:linear-gradient(90deg,#15803d,#22c55e);color:#04210f;display:flex;align-items:center;padding-left:10px}
+.td {flex:1;background:linear-gradient(90deg,#dc2626,#991b1b);color:#fee2e2;display:flex;align-items:center;justify-content:flex-end;padding-right:10px}
+.mid {position:absolute;left:50%;top:0;bottom:0;width:2px;background:#ffffffaa}
+.cm {position:relative;height:12px;border-radius:8px;background:linear-gradient(90deg,#ef4444,#f5c542,#22c55e)}
+.cm i {position:absolute;top:-4px;width:6px;height:20px;border-radius:3px;background:#fff;box-shadow:0 0 6px #000}
+.chips {display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+.chip {font-size:.7rem;padding:3px 8px;border-radius:6px;background:#161d2e;font-family:'JetBrains Mono',monospace}
+.cash {margin-top:10px;border-radius:12px;padding:12px;font-size:.82rem;background:#101728;border:1px solid #1f2a40;color:#9fb0d0;line-height:1.5}
+.cash.go {background:#0b3d2a;border-color:#22c55e}.cash.cut {background:#4a1220;border-color:#ef4444}.cash.warn {background:#3a2a08;border-color:#92400e}
+.cash .act {font-size:1.02rem;font-weight:800}
+.brains {margin-top:12px;border:1px solid #232f48;border-radius:10px;padding:8px 10px}
+.tb {height:4px;background:#1a2338;border-radius:4px;margin-top:14px}
+.tb div {height:4px;border-radius:4px;background:linear-gradient(90deg,#f5c542,#fb923c)}
+.foot {display:flex;justify-content:space-between;color:#5b6885;font-size:.72rem;margin-top:8px}
+</style>""", unsafe_allow_html=True)
 
 if not os.environ.get("KALSHI_KEY_ID") or not os.environ.get("KALSHI_PRIVATE_KEY_PEM"):
     st.error("Missing secrets: set KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PEM with `fly secrets set`.")
@@ -1163,10 +1754,17 @@ S["safe_max_price"] = sb.slider("Max contract price for SAFE buys (%)", 55, 90, 
 S["scalp_on"] = sb.toggle("Enable SCALP signals", value=bool(SV["scalp_on"]))
 S["scalp_tp"] = sb.slider("Scalp profit target (%)", 3, 15, _i("scalp_tp"))
 S["scalp_sl"] = sb.slider("Scalp stop loss (%)", 4, 12, _i("scalp_sl"))
+S["max_entries"] = sb.slider("Max entries per market (extra ones only add to a winner)", 1, 3, _i("max_entries"))
+S["add_min_gain"] = sb.slider("A winner must be up at least (%) before adding", 1, 20, _i("add_min_gain"))
+
+sb.subheader("The 3 brains")
+S["brains_needed"] = sb.slider("Brains that must agree before a trade", 1, 3, _i("brains_needed"))
+S["w_math"] = sb.slider("Math brain weight (distance to target, volatility, time)", 0, 100, _i("w_math"))
+S["w_chart"] = sb.slider("Chart brain weight (indicators, patterns, TradingView)", 0, 100, _i("w_chart"))
+S["w_flow"] = sb.slider("Flow brain weight (Binance flow, funding, CoinGlass)", 0, 100, _i("w_flow"))
 
 sb.subheader("Sizing")
-S["bankroll"] = sb.number_input("Bankroll for stake suggestions ($)", 5.0, 10000.0,
-                                float(SV["bankroll"]), step=5.0)
+S["bankroll"] = sb.number_input("Bankroll for stake suggestions ($)", 5.0, 10000.0, float(SV["bankroll"]), step=5.0)
 S["kelly"] = sb.slider("Kelly fraction (smaller = safer)", 0.05, 0.50, float(SV["kelly"]), step=0.05)
 S["max_stake_pct"] = sb.slider("Max stake per trade (% of bankroll)", 1, 10, _i("max_stake_pct"))
 S["bet_min"], S["bet_max"] = sb.slider("Price per bet range: min / max ($)", 0.5, 30.0,
@@ -1182,9 +1780,19 @@ S["follow_kalshi"] = sb.toggle("Follow Kalshi unless the bot has proven it is mo
                                value=bool(SV["follow_kalshi"]))
 S["never_against"] = sb.slider("Never go against Kalshi when it is this sure (%)", 60, 95, _i("never_against"))
 S["shrink"] = sb.slider("Trust market over model %", 0, 100, _i("shrink"))
+S["auto_trust"] = sb.toggle("Auto-tune that trust from measured accuracy", value=bool(SV["auto_trust"]))
 S["max_edge"] = sb.slider("Skip if edge above (%) - likely model error", 6, 30, _i("max_edge"))
-S["tech_weight"] = sb.slider("Weight on RSI/EMA indicators (%)", 0, 50, _i("tech_weight"))
+S["max_spread"] = sb.slider("Skip if Kalshi bid/ask spread is wider than (%)", 1, 15, _i("max_spread"))
+S["max_disagree"] = sb.slider("Skip if model and Kalshi differ by more than (%)", 10, 50, _i("max_disagree"))
 S["proven_min"] = sb.slider("Settled markets needed to count as proven", 20, 200, _i("proven_min"))
+
+sb.subheader("Data sources")
+S["src_kraken"] = sb.toggle("Kraken prices", value=bool(SV["src_kraken"]))
+S["src_binance"] = sb.toggle("Binance prices + flow + futures", value=bool(SV["src_binance"]))
+S["src_tv"] = sb.toggle("TradingView technical rating (unofficial)", value=bool(SV["src_tv"]))
+S["src_coinglass"] = sb.toggle("CoinGlass funding (needs COINGLASS_API_KEY, paid)", value=bool(SV["src_coinglass"]))
+S["max_src_gap"] = sb.slider("No calls if exchange prices differ by more than (%)", 0.1, 1.0,
+                             float(SV["max_src_gap"]), step=0.1)
 
 sb.subheader("Exits")
 S["take_profit"] = sb.slider("Take Profit %", 8, 30, _i("take_profit"))
@@ -1193,11 +1801,17 @@ S["force_close"] = sb.slider("Force close under (seconds)", 20, 60, _i("force_cl
 S["flip_exit"] = sb.slider("Exit if my side's win chance drops below %", 25, 50, _i("flip_exit"))
 S["profit_lock"] = sb.slider("Lock profit if my side's win chance below %", 40, 60, _i("profit_lock"))
 S["min_hold"] = sb.slider("Min hold before flip exit (sec)", 0, 90, _i("min_hold"))
+S["trail_on"] = sb.toggle("Trailing stop", value=bool(SV["trail_on"]))
+S["trail_start"] = sb.slider("Trailing stop starts after a gain of (points)", 5, 25, _i("trail_start"))
+S["trail_back"] = sb.slider("Cash out if price falls back from its high by (points)", 3, 15, _i("trail_back"))
 
 sb.subheader("Discord alerts")
 S["discord_on"] = sb.toggle("Send Discord alerts", value=bool(SV["discord_on"]))
 S["discord_webhook"] = sb.text_input("Webhook URL (or set the DISCORD_WEBHOOK_URL secret)",
                                      value=SV["discord_webhook"], type="password")
+S["ping_everyone"] = sb.toggle("@everyone on alerts", value=bool(SV["ping_everyone"]))
+S["ping_important_only"] = sb.toggle("...only for BUY / SCALP / CASH OUT / CUT LOSSES (not HOLD / WAIT)",
+                                     value=bool(SV["ping_important_only"]))
 S["alert_buy"] = sb.toggle("BUY alerts", value=bool(SV["alert_buy"]))
 S["alert_scalp"] = sb.toggle("SCALP alerts (buy at x%, sell at x%)", value=bool(SV["alert_scalp"]))
 S["alert_wait"] = sb.toggle("WAIT alerts (once per market)", value=bool(SV["alert_wait"]))
@@ -1205,30 +1819,201 @@ S["alert_hold"] = sb.toggle("HOLD updates", value=bool(SV["alert_hold"]))
 S["alert_cash"] = sb.toggle("CASH OUT alerts", value=bool(SV["alert_cash"]))
 S["alert_cut"] = sb.toggle("CUT LOSSES alerts", value=bool(SV["alert_cut"]))
 S["hold_every"] = sb.slider("HOLD update every (sec)", 60, 600, _i("hold_every"), step=30)
-if sb.button("Send test alert"):
-    if send_discord(S, "✅ Test alert from your Kalshi bot. Alerts are working."):
+if sb.button("Send test alert (pings if @everyone is on)"):
+    if send_discord(S, "✅ Test alert from your Kalshi bot. Alerts are working.", important=True):
         sb.success("Sent. Check your Discord channel.")
     else:
         sb.error("Could not send. Check the webhook URL and that alerts are on.")
 
 sb.subheader("Assets")
-S["assets"] = sb.multiselect("Assets", list(ASSETS.keys()),
-                             default=[a for a in SV["assets"] if a in ASSETS])
+S["assets"] = sb.multiselect("Assets", list(ASSETS.keys()), default=[a for a in SV["assets"] if a in ASSETS])
 S["show_tv"] = sb.toggle("TradingView charts", value=bool(SV["show_tv"]))
 sb.markdown("---")
-sb.caption("Settings are saved automatically. The engine runs on the server, so alerts, "
-           "exits and logging keep going when this page is closed. A market you trade or "
-           "cash out of is locked: the bot will not buy back in.")
+sb.caption("Settings are saved automatically. The engine runs on the server, so alerts, exits and logging "
+           "keep going when this page is closed. A market you cash out of is locked: the bot will not buy back in.")
 
 save_settings(S)
 
-# ---------------------------- dashboard ----------------------------
-st.title("Kalshi Full Auto Bot")
+
+# ---------------------------- rendering helpers ----------------------------
+def esc(x):
+    return _html.escape(str(x))
 
 
-@st.fragment(run_every=5)
-def dashboard():
-    now = time.time()
+def px(v):
+    return f"${v:,.2f}" if v >= 100 else f"${v:,.4f}"
+
+
+def spark(vals, lo=None, hi=None, color="#9fb0d0", mid=None):
+    if len(vals) < 2:
+        return '<div class="sub">collecting data…</div>'
+    lo = min(vals) if lo is None else lo
+    hi = max(vals) if hi is None else hi
+    if mid is not None:
+        lo, hi = min(lo, mid), max(hi, mid)
+    rng = (hi - lo) or 1e-9
+    pts = " ".join(f"{i * 260 / (len(vals) - 1):.1f},{38 - (v - lo) / rng * 36:.1f}" for i, v in enumerate(vals))
+    ml = ""
+    if mid is not None:
+        y = 38 - (mid - lo) / rng * 36
+        ml = f'<line x1="0" x2="260" y1="{y:.1f}" y2="{y:.1f}" stroke="#f5c542" stroke-width="1" stroke-dasharray="4"/>'
+    return (f'<svg viewBox="0 0 260 40" width="100%" height="40" preserveAspectRatio="none">{ml}'
+            f'<polyline fill="none" stroke="{color}" stroke-width="2" points="{pts}"/></svg>')
+
+
+def chip(n, v):
+    c, a = ("#22c55e", "▲") if v > 0 else ("#ef4444", "▼") if v < 0 else ("#7d8aa5", "●")
+    return f'<span class="chip" style="color:{c}">{esc(n)} {a}</span>'
+
+
+def pat_html(d):
+    p = d.get("pat")
+    if not p or p["name"] == "None":
+        return '<div class="plan" style="margin-top:10px">📐 No clear chart pattern on the 1-min candles</div>'
+    col = "#22c55e" if p["bias"] > 0 else "#ef4444" if p["bias"] < 0 else "#f5c542"
+    arr = "▲ bullish" if p["bias"] > 0 else "▼ bearish" if p["bias"] < 0 else "● neutral"
+    bits = []
+    if p["target"]:
+        bits.append(f'target {px(p["target"])}')
+    if p["inv"] and p["bias"]:
+        bits.append(f'invalid {"below" if p["bias"] > 0 else "above"} {px(p["inv"])}')
+    if p["state"] == "CONFIRMED":
+        bits.append(f'volume {d["vr"]:.1f}x')
+    return ('<div style="margin-top:10px;border:1px solid #232f48;border-radius:10px;padding:8px 10px">'
+            f'<div class="bl" style="margin:0 0 4px"><span>📐 Chart pattern</span><span style="color:{col}">{arr} · {p["state"]}</span></div>'
+            f'<b>{esc(p["name"])}</b><div class="plan" style="text-align:left">{" · ".join(bits)}</div></div>')
+
+
+def brains_html(d):
+    names = (("math", "📐 Math"), ("chart", "📈 Chart"), ("flow", "🌊 Flow"))
+    cells = []
+    for key, label in names:
+        p = d["brains"].get(key)
+        if p is None:
+            cells.append(f'<span class="chip" style="color:#7d8aa5">{label} n/a</span>')
+            continue
+        v = d["bvotes"].get(key, 0)
+        c, a = ("#22c55e", "▲") if v > 0 else ("#ef4444", "▼") if v < 0 else ("#7d8aa5", "●")
+        cells.append(f'<span class="chip" style="color:{c}">{label} {p * 100:.0f}% {a}</span>')
+    return ('<div class="brains"><div class="bl" style="margin:0 0 6px"><span>🧠 The 3 brains</span>'
+            f'<span>{d["agree_n"]} of {d["avail_n"]} agree · need {d["need"]}</span></div>'
+            f'<div class="chips" style="margin-top:0">{"".join(cells)}</div></div>')
+
+
+def nxt_html(d):
+    n = d.get("nxt")
+    if not n:
+        return ""
+    u = round(n["p"] * 100)
+    up_ = n["p"] >= 0.5
+    col = "#7d8aa5" if n["neutral"] else "#22c55e" if up_ else "#ef4444"
+    head = "● NEUTRAL" if n["neutral"] else ("▲ UP lean" if up_ else "▼ DOWN lean")
+    s = int(n["opens"])
+    ch = "".join(chip(k, v) for k, v in n["parts"].items())
+    if n["fade"]:
+        ch += chip("RSI fade", n["fade"])
+    if n["k"] is not None:
+        kal = f'Kalshi next market: YES {n["k"] * 100:.0f}%'
+    elif n["listed"]:
+        kal = "Kalshi next market listed, no price yet"
+    else:
+        kal = "Kalshi hasn’t listed the next market yet"
+    return "".join([
+        '<div style="margin-top:12px;border:1px dashed #3b4a6b;border-radius:12px;padding:10px">',
+        f'<div class="bl" style="margin:0 0 6px"><span>🔮 Next window outlook</span><span>opens in {s // 60}:{s % 60:02d}</span></div>',
+        f'<div style="display:flex;justify-content:space-between;align-items:center"><b style="color:{col}">{head}</b><span class="pill">{n["label"]}</span></div>',
+        f'<div class="tug" style="height:22px;margin-top:8px"><div class="tu" style="width:{u}%">▲ {u}%</div><div class="td">{100 - u}% ▼</div><div class="mid"></div></div>',
+        f'<div class="chips">{ch}</div>',
+        f'<div class="plan" style="text-align:left">{kal}. Display only, not a trade call.</div></div>'])
+
+
+def pos_html(p):
+    ent = f'{p["entry"] * 100:.0f}%' if p.get("entry") else "?"
+    head = f'{p["side"].upper()} ×{p["count"]} bought {ent} · now {p["current"] * 100:.0f}% · '
+    pn = f'<span class="{"up" if p["pnl"] >= 0 else "dn"}">{p["pnl"] * 100:+.1f}%</span>'
+    flip = p.get("flip")
+    bar = ""
+    if flip is not None:
+        f_ = flip * 100
+        col = "#22c55e" if f_ < 30 else "#f5c542" if f_ < 45 else "#ef4444"
+        bar = (f'<div class="bl" style="margin:10px 0 4px"><span>Flip chance</span><span style="color:{col}">{f_:.0f}%</span></div>'
+               f'<div class="cm" style="background:linear-gradient(90deg,#22c55e,#f5c542,#ef4444)"><i style="left:calc({f_:.0f}% - 3px)"></i></div>')
+    if p.get("status"):
+        kind = exit_kind(p["status"], p["pnl"])
+        act, cls = ("💰 CASH OUT NOW", "go") if kind == "CASH" else ("✂️ CUT LOSSES", "cut")
+        why = REASONS.get(p["status"], p["status"])
+    elif flip is not None and flip >= 0.30:
+        act, cls, why = "⚠️ WATCH CLOSELY", "warn", f"Flip chance is {flip * 100:.0f}%. Be ready to sell."
+    else:
+        act, cls, why = "✋ HOLD", "", "Holding is worth more than selling right now."
+    return f'<div class="cash {cls}" style="border-width:2px"><div class="act">{act}</div>{esc(why)}<br>{head}{pn}{bar}</div>'
+
+
+def card(d, now, poss):
+    a = d["asset"]
+    if "err" in d:
+        return (f'<div class="card"><div class="hdr"><span class="sym">{a}</span><span class="pill">OFFLINE</span></div>'
+                f'<div class="sub">{esc(d["err"])}</div></div>')
+    secs = int(max(0, d["close_ts"] - now))
+    side = d["side"]
+    if d["should_trade"]:
+        if d["mode"] == "SCALP":
+            bc, bt = "scalp", f'⚡ SCALP {side.upper()} @ {d["cost"] * 100:.0f}%'
+        else:
+            bc, bt = side, f'{"▲" if side == "yes" else "▼"} SAFE BUY {side.upper()} @ {d["cost"] * 100:.0f}%'
+    elif any(w.startswith(("paused", "daily loss")) for w in d["why"]):
+        bc, bt = "none", "⚠ NO TRADE"
+    else:
+        bc, bt = "none", "WAIT · NO TRADE YET"
+    u, cf = round(d["adj"] * 100), d["conf"]
+    cl = "HIGH" if cf >= 70 else "MEDIUM" if cf >= 45 else "LOW"
+    c1, c2 = ("up" if d["pct"] >= 0 else "dn"), ("up" if d["chg5"] >= 0 else "dn")
+    chips = ("".join(chip(k, v) for k, v in d["votes"].items()) + f'<span class="chip" style="color:#9fb0d0">RSI {d["rsi"]:.0f}</span>'
+             f'<span class="chip" style="color:#9fb0d0">VOL {d["vr"]:.1f}x</span>')
+    ph = "".join(pos_html(p) for p in poss) or '<div class="cash">No open position · <b>nothing to cash out</b></div>'
+    return "".join([
+        f'<div class="card"><div class="hdr"><span><span class="sym">{a}</span><span class="nm">{esc(ASSET_NAMES.get(a, ""))}</span></span>',
+        f'<span class="pill">⏱ {secs // 60}:{secs % 60:02d}</span></div>',
+        f'<div class="banner {bc}">{bt}</div><div class="plan">{esc(d["plan"])}</div>',
+        f'<div class="price">{px(d["spot"])}</div>',
+        f'<div><span class="{c1}">{"▲" if d["pct"] >= 0 else "▼"} {d["pct"]:+.3f}% vs target</span> &nbsp; <span class="{c2}">{d["chg5"]:+.2f}% (5m)</span></div>',
+        '<div class="bl"><span>Up vs Down</span><span>blend of model + Kalshi</span></div>',
+        f'<div class="tug"><div class="tu" style="width:{u}%">▲ UP {u}%</div><div class="td">DOWN {100 - u}% ▼</div><div class="mid"></div></div>',
+        f'<div class="bl"><span>Confidence</span><span>{cl} · {cf:.0f}%</span></div>',
+        f'<div class="cm"><i style="left:calc({cf:.0f}% - 3px)"></i></div>',
+        brains_html(d),
+        f'<div class="chips">{chips}</div>',
+        pat_html(d),
+        '<div class="bl"><span>1-min price vs target</span><span>last 15 min</span></div>',
+        spark(d["closes"], color="#22c55e" if d["pct"] >= 0 else "#ef4444", mid=d["strike"]),
+        f'<div class="bl"><span>UP % each minute</span><span>{len(d["hist"])} min</span></div>',
+        spark(d["hist"], lo=0, hi=1, color="#60a5fa", mid=0.5),
+        nxt_html(d),
+        f'<div class="grid"><div><div class="k">Kalshi target</div><div class="val gold">{px(d["strike"])}</div></div>',
+        f'<div><div class="k">Edge after fees</div><div class="val {"up" if d["edge"] > 0 else "dn"}">{d["edge"] * 100:+.1f}%</div></div></div>',
+        f'<div class="k">Kalshi says</div><div class="val">YES {d["mid"] * 100:.0f}% / NO {100 - d["mid"] * 100:.0f}%</div>',
+        ph,
+        f'<div class="tb"><div style="width:{min(secs / 9, 100):.0f}%"></div></div>',
+        f'<div class="foot"><span>{esc(d["ticker"])}</span><span>{esc(" + ".join(d["srcs"]))}</span></div></div>'])
+
+
+ASSET_NAMES = {"BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "XRP", "DOGE": "Dogecoin"}
+
+
+def mem_usage():
+    try:
+        cur = int(open("/sys/fs/cgroup/memory.current").read())
+        mx = open("/sys/fs/cgroup/memory.max").read().strip()
+        return cur / 1e6, (None if mx == "max" else int(mx) / 1e6)
+    except Exception:
+        try:
+            import resource
+            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, None
+        except Exception:
+            return None, None
+
+
+def health_panel(now):
     last_tick = float(meta_get("last_tick", 0) or 0)
     age = now - last_tick if last_tick else None
     if age is None:
@@ -1236,14 +2021,63 @@ def dashboard():
                    "the reason is listed here.")
         for _at, _src, _msg in dbq("SELECT at, src, msg FROM elog ORDER BY id DESC LIMIT 3"):
             st.caption(f"{_src}: {_msg}")
-        _rerr = meta_get("remote_error")
-        if _rerr:
-            st.caption(f"Upstash problem: {_rerr}")
     elif age > 60:
         st.error(f"Engine has not run for {age:.0f}s. Check `fly logs`.")
+    rerr = meta_get("remote_error")
+    if remote_on() and rerr:
+        st.warning(f"Upstash is not working, so nothing is being backed up: {rerr}. Check the two secrets "
+                   "(name and value) and that you used the normal token, not the read-only one.")
+    if remote_on():
+        lb = float(meta_get("last_backup", 0) or 0)
+        persist = ("☁️ Settings and logs are backed up to Upstash"
+                   + (f" · last backup {now - lb:.0f}s ago" if lb else " · first backup pending"))
+        try:
+            owner = cached("lockowner", 300, lambda: remote_cmd(["GET", LOCK_KEY]))
+            if owner and str(owner) != MACHINE_ID:
+                st.warning("The engine is running on a DIFFERENT Fly machine than this page. You have more than "
+                           "one machine: delete the extras in the Fly dashboard (Machines) so settings you change "
+                           "here reach the engine.")
+        except Exception:
+            pass
+    elif os.path.ismount(os.path.dirname(DB_PATH)):
+        persist = "💾 Settings and logs are saved on the Fly volume"
     else:
-        st.caption(f"Engine running · last cycle {age:.0f}s ago · "
-                   f"Discord {'on' if webhook_url(S) and S['discord_on'] else 'off'}")
+        persist = ""
+        st.warning("Nothing is saved between restarts yet: settings and logs reset when the machine restarts. "
+                   "Add the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets (free Upstash database).")
+    try:
+        boots = [b for b in json.loads(meta_get("boots", "[]") or "[]") if now - b < 86400]
+    except Exception:
+        boots = []
+    used, cap = mem_usage()
+    memtxt = ""
+    if used is not None:
+        memtxt = f" · memory {used:.0f}" + (f" / {cap:.0f} MB" if cap else " MB")
+        if cap and used / cap > 0.85:
+            st.warning(f"Memory is almost full ({used:.0f} of {cap:.0f} MB). That is the usual cause of the machine "
+                       "restarting by itself. Set `memory = \"1gb\"` in fly.toml and redeploy.")
+    if len(boots) >= 4:
+        st.warning(f"The engine restarted {len(boots)} times in the last 24 hours. Look at Fly's dashboard events "
+                   "for out-of-memory kills or crashes (or many deploys).")
+    st.caption(f"Engine {'running' if age is not None and age <= 60 else 'not running'}"
+               + (f" · last cycle {age:.0f}s ago" if age is not None else "")
+               + f" · {len(boots)} start(s) in 24h{memtxt} · Discord "
+               + ("on" if webhook_url(S) and S["discord_on"] else "off") + (f" · {persist}" if persist else ""))
+    srcs, _ = get_snap("sources")
+    if srcs:
+        parts = []
+        for name, v in sorted(srcs.items()):
+            parts.append(f"{'🟢' if v['ok'] else '🔴'} {name}" + (f" ({v['err'][:40]})" if v.get("err") and not v["ok"] else ""))
+        st.caption("Data sources: " + " · ".join(parts))
+    if S["src_coinglass"] and not os.environ.get("COINGLASS_API_KEY"):
+        st.caption("CoinGlass is switched on but no COINGLASS_API_KEY secret is set, so it is skipped (it is a paid API).")
+
+
+# ---------------------------- dashboard ----------------------------
+@st.fragment(run_every=5)
+def dashboard():
+    now = time.time()
+    health_panel(now)
 
     if S["auto_trade"]:
         st.warning("AUTO TRADE IS ON: the bot is placing and closing real orders with your Kalshi money, "
@@ -1251,81 +2085,54 @@ def dashboard():
     else:
         st.caption("Auto Trade is off: the bot only sends alerts and logs signals.")
 
+    positions, _ = get_snap("positions")
+    positions = positions or []
+    n, wins, avg = dbq("SELECT COUNT(*), COALESCE(SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END),0), "
+                       "COALESCE(AVG(pnl),0) FROM trades")[0]
     bal = float(meta_get("balance", 0) or 0)
-    st.metric("Available Balance", f"${bal:.2f}")
-
-    if remote_on() and meta_get("remote_error"):
-        st.warning(f"Upstash is not working, so nothing is being backed up: {meta_get('remote_error')}. "
-                   "Check the two secrets (name and value) and that you used the normal token, not the "
-                   "read-only one.")
-    if remote_on():
-        lb = float(meta_get("last_backup", 0) or 0)
-        st.caption("☁️ Settings and logs are backed up to Upstash"
-                   + (f" · last backup {now - lb:.0f}s ago" if lb else " · first backup pending"))
-        try:
-            owner = cached("lockowner", 300, lambda: remote_cmd(["GET", LOCK_KEY]))
-            if owner and str(owner) != MACHINE_ID:
-                st.warning("The engine is running on a DIFFERENT Fly machine than this page. You have more "
-                           "than one machine: delete the extras in the Fly dashboard (Machines) so settings "
-                           "you change here reach the engine.")
-        except Exception:
-            pass
-    elif os.path.ismount(os.path.dirname(DB_PATH)):
-        st.caption("💾 Settings and logs are saved on the Fly volume")
-    else:
-        st.warning("Nothing is saved between restarts yet: settings and logs reset when the machine "
-                   "restarts. Add the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets "
-                   "(free Upstash database) to fix this.")
-
+    sk = skill_scores()
+    skill = f"{sk[0]:.3f} vs {sk[1]:.3f}" if sk and sk[2] >= 10 else "collecting…"
+    skill_s = (f"model vs Kalshi error · n={sk[2]}" if sk and sk[2] >= 10
+               else f"needs 10+ finished windows (have {sk[2] if sk else 0})")
+    today = daily_pnl_usd()
+    alerts = [f'{p["asset"]} {p["side"].upper()}' for p in positions if p.get("status")]
+    bar = f'<div class="alert red">💰 EXIT SIGNAL: {esc(", ".join(alerts))}</div>' if alerts else ""
+    nowdt = datetime.now(timezone.utc)
+    st.markdown(
+        f'<div class="top"><div><div class="title">⚡ Kalshi 15-Min Crypto Desk</div>'
+        f'<div class="sub">3 brains · multi-exchange prices · self-check · exits and alerts run on the server</div></div>'
+        f'<div class="live">● LIVE · {nowdt.strftime("%H:%M:%S")} UTC</div></div>{bar}'
+        f'<div class="stats"><div class="stat"><div class="l">Balance</div><div class="v">${bal:,.2f}</div>'
+        f'<div class="s">today ${today:+.2f} · cap -${S["daily_loss_cap"]:.2f}</div></div>'
+        f'<div class="stat"><div class="l">Win rate (bot trades)</div><div class="v">{(wins / n * 100) if n else 0:.0f}%</div>'
+        f'<div class="s">{int(wins)} W / {n - int(wins)} L</div></div>'
+        f'<div class="stat"><div class="l">Avg result / trade</div><div class="v">{avg * 100:+.1f}%</div></div>'
+        f'<div class="stat"><div class="l">Open positions</div><div class="v">{len(positions)}</div></div>'
+        f'<div class="stat"><div class="l">Skill check (lower = better)</div><div class="v">{skill}</div>'
+        f'<div class="s">{skill_s}</div></div></div>', unsafe_allow_html=True)
     if S["pause_on_losses"] and losing_streak():
-        st.warning("Paused: the last 3 closed trades were losses.")
-    pnl_today = daily_pnl_usd()
-    st.caption(f"Realized today (bot-closed trades): ${pnl_today:+.2f} · cap -${S['daily_loss_cap']:.2f}")
+        st.warning("Paused: the last 3 closed trades were losses. Use 'Resume trading' under Trade History.")
 
-    pos, _ = get_snap("positions")
-    if pos:
-        st.subheader("Open positions")
-        for p in pos:
-            tag = f"`{p['status']}`" if p.get("status") else "hold"
-            wc = f" · win chance {p['my_prob'] * 100:.0f}%" if p.get("my_prob") is not None else ""
-            ent = f"{p['entry'] * 100:.0f}%" if p.get("entry") else "?"
-            st.write(f"**{p['asset']} {p['side'].upper()}** ×{p['count']} · bought {ent} → now "
-                     f"{p['current'] * 100:.0f}% · PnL **{p['pnl'] * 100:+.1f}%**{wc} · "
-                     f"{fmt_secs(max(0, p['secs_left']))} left · {tag}")
-        st.divider()
-
-    n_ok = len([a for a in S["assets"]])
-    cols = st.columns(n_ok or 1)
-    for i, asset in enumerate(S["assets"]):
-        with cols[i]:
-            st.subheader(asset)
+    assets = S["assets"]
+    cols = st.columns(3)
+    for i, asset in enumerate(assets):
+        with cols[i % 3]:
             d, at = get_snap(f"asset:{asset}")
             if not d:
-                st.caption("Waiting for the first cycle...")
+                st.markdown(f'<div class="card"><div class="sym">{asset}</div><div class="sub">Waiting for the first cycle…</div></div>',
+                            unsafe_allow_html=True)
                 continue
-            if "err" in d:
-                st.warning(d["err"])
-                continue
-            secs = max(0, d["close_ts"] - now)
-            st.metric("Spot", f"${d['spot']:,.4f}" if d["spot"] < 10 else f"${d['spot']:,.2f}",
-                      f"{secs:.0f}s left")
-            st.progress(int(d["up"] * 100), text=f"P(UP) {d['up'] * 100:.1f}%")
-            st.write(f"Model {d['up'] * 100:.0f}% → adj {d['adj'] * 100:.0f}% vs Kalshi {d['mid'] * 100:.0f}%")
-            st.write(f"Edge **{d['edge'] * 100:.1f}%** → **{d['side'].upper()}** @ {d['cost'] * 100:.0f}%")
-            if d["should_trade"]:
-                st.write(f"Signal: `{d['mode']}` → **{d['side'].upper()}**")
-            else:
-                st.write("Signal: `wait`")
-                if d["why"]:
-                    st.caption("; ".join(d["why"]))
-            logged = dbq("SELECT 1 FROM signals WHERE ticker=?", (d["ticker"],))
-            if logged:
-                st.caption("Logged for accuracy test ✓")
-            elif secs >= LOG_WINDOW[1]:
-                st.caption(f"Will be logged in {secs - LOG_WINDOW[1]:.0f}s")
-            else:
-                st.caption("Not logged (engine did not see this market in its window)")
-
+            mine = [p for p in positions if p.get("asset") == asset]
+            st.markdown(card(d, now, mine), unsafe_allow_html=True)
+            if "err" not in d:
+                logged = dbq("SELECT 1 FROM signals WHERE ticker=?", (d["ticker"],))
+                secs = max(0, d["close_ts"] - now)
+                if logged:
+                    st.caption("Logged for accuracy test ✓")
+                elif secs >= LOG_WINDOW[1]:
+                    st.caption(f"Will be logged in {secs - LOG_WINDOW[1]:.0f}s")
+                else:
+                    st.caption("Not logged (engine did not see this market in its window)")
     errs = dbq("SELECT at, src, msg FROM elog ORDER BY id DESC LIMIT 5")
     if errs:
         with st.expander(f"Recent engine errors ({len(errs)})"):
@@ -1336,7 +2143,7 @@ def dashboard():
 dashboard()
 
 
-def tradingview(symbol, height=380):
+def tradingview(symbol, height=440):
     components.html(f"""
     <div class="tradingview-widget-container">
       <div id="tv_{abs(hash(symbol))}"></div>
@@ -1352,24 +2159,35 @@ def tradingview(symbol, height=380):
     </div>""", height=height + 10)
 
 
+def tv_gauge(symbol, height=440):
+    cfg = json.dumps({"interval": "1m", "width": "100%", "height": height, "symbol": symbol,
+                      "colorTheme": "dark", "isTransparent": True, "locale": "en"})
+    components.html(f"""<div class="tradingview-widget-container"><div class="tradingview-widget-container__widget"></div>
+<script src="https://s3.tradingview.com/external-embedding/embed-widget-technical-analysis.js" async>{cfg}</script></div>""",
+                    height=height + 10)
+
+
 if S["show_tv"] and S["assets"]:
     st.divider()
     st.subheader("TradingView")
     for tab, a in zip(st.tabs(S["assets"]), S["assets"]):
         with tab:
-            tradingview(ASSETS[a][2])
+            c1, c2 = st.columns([3, 1])
+            with c1:
+                tradingview(ASSETS[a][2])
+            with c2:
+                tv_gauge(ASSETS[a][2])
 
 st.divider()
 st.subheader("Trade History")
 if st.button("Resume trading after a pause"):
     meta_set("pause_reset_id", dbq("SELECT COALESCE(MAX(id),0) FROM trades")[0][0])
     st.rerun()
-rows = dbq("SELECT ticker, side, entry_price, exit_price, pnl, status FROM trades ORDER BY id DESC LIMIT 12")
+rows = dbq("SELECT closed_at, ticker, side, entry_price, exit_price, pnl, status FROM trades ORDER BY id DESC LIMIT 40")
 if rows:
-    for r in rows:
-        color = "green" if (r[4] or 0) > 0 else "red"
-        st.markdown(f"`{r[0]}` {r[1].upper()} | {r[2]:.2f} → {r[3]:.2f} | "
-                    f":{color}[{(r[4] or 0) * 100:+.1f}%] | {r[5]}")
+    st.dataframe([{"closed": r[0][:19].replace("T", " "), "market": r[1], "side": r[2].upper(),
+                   "entry %": round((r[3] or 0) * 100, 1), "exit %": round((r[4] or 0) * 100, 1),
+                   "result %": round((r[5] or 0) * 100, 1), "how": r[6]} for r in rows])
 else:
     st.write("No trades yet")
 
@@ -1388,14 +2206,12 @@ def accuracy_panel():
     c1.metric("Logged", total)
     c2.metric(f"Settled (counts toward {need})", settled)
     c3.metric("Waiting to settle", total - settled)
-    st.caption(f"A market is logged when it has {LOG_WINDOW[0]}-{LOG_WINDOW[1]} seconds left. The engine "
-               f"does this on the server, so the page does not need to be open. "
+    st.caption(f"A market is logged when it has {LOG_WINDOW[0]}-{LOG_WINDOW[1]} seconds left. The engine does "
+               f"this on the server, so the page does not need to be open. "
                f"Status: {'PROVEN' if proven else 'not proven yet'}")
-
     last = dbq("SELECT ticker, logged_at FROM signals ORDER BY id DESC LIMIT 1")
     st.caption(f"Last market logged: {last[0][0]} at {last[0][1][:19]} UTC" if last
                else "Nothing logged yet. The first market is logged within about 15 minutes.")
-
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=25)).isoformat()
     stale = dbq("SELECT COUNT(*) FROM signals WHERE result IS NULL AND logged_at < ?", (cutoff,))[0][0]
     if stale:
@@ -1404,16 +2220,22 @@ def accuracy_panel():
     if note:
         st.caption(f"Last settlement check: {note}")
 
-    rows = dbq("SELECT model_up, mid, side, cost, would_trade, result FROM signals WHERE result IS NOT NULL")
+    rows = dbq("SELECT model_up, mid, side, cost, would_trade, result, b_math, b_chart, b_flow "
+               "FROM signals WHERE result IS NOT NULL")
     if not rows:
         return
-    bm = sum((r[0] - (1.0 if r[5] == "yes" else 0.0)) ** 2 for r in rows) / len(rows)
-    bk = sum((r[1] - (1.0 if r[5] == "yes" else 0.0)) ** 2 for r in rows) / len(rows)
+    y = lambda r: 1.0 if r[5] == "yes" else 0.0
+    bm = sum((r[0] - y(r)) ** 2 for r in rows) / len(rows)
+    bk = sum((r[1] - y(r)) ** 2 for r in rows) / len(rows)
     d1, d2 = st.columns(2)
-    d1.metric("Model error (Brier, lower=better)", f"{bm:.3f}")
-    d2.metric("Kalshi price error (Brier)", f"{bk:.3f}",
-              "model beats market" if bm < bk else "market beats model",
+    d1.metric("All 3 brains combined (error, lower=better)", f"{bm:.3f}")
+    d2.metric("Kalshi price error", f"{bk:.3f}", "model beats market" if bm < bk else "market beats model",
               delta_color="normal" if bm < bk else "inverse")
+    e1, e2, e3 = st.columns(3)
+    for col, (label, idx) in zip((e1, e2, e3), (("Math brain", 6), ("Chart brain", 7), ("Flow brain", 8))):
+        rr = [r for r in rows if r[idx] is not None]
+        col.metric(label, f"{sum((r[idx] - y(r)) ** 2 for r in rr) / len(rr):.3f}" if rr else "n/a",
+                   f"{len(rr)} markets" if rr else None, delta_color="off")
     hyp = [r for r in rows if r[4]]
     if hyp:
         pnl, wins = 0.0, 0
@@ -1426,4 +2248,4 @@ def accuracy_panel():
 
 
 accuracy_panel()
-st.caption("Engine + Discord alerts + Locks + Kelly + SAFE/SCALP + Calibration")
+st.caption("3 brains · Discord alerts · locks · Kelly · SAFE/SCALP · calibration")
