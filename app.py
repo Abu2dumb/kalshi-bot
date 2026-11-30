@@ -14,6 +14,18 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 # ---------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------
+def clean_val(v):
+    """Strip spaces and one pair of surrounding quotes (a secret pasted as "value" would otherwise break)."""
+    v = (v or "").strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1].strip()
+    return v
+
+
+def env(name, default=""):
+    return clean_val(os.environ.get(name, default))
+
+
 BASE = os.environ.get("KALSHI_BASE_URL", "https://api.elections.kalshi.com/trade-api/v2")
 API_PREFIX = "/trade-api/v2"
 DB_PATH = os.path.join(os.environ.get("DB_DIR", "/data"), "trades.db")
@@ -64,6 +76,7 @@ DEFAULTS = {
     "discord_on": True, "discord_webhook": "",
     "alert_buy": True, "alert_scalp": True, "alert_wait": True,
     "alert_hold": True, "alert_cash": True, "alert_cut": True, "hold_every": 180,
+    "alert_result": True, "record_footer": True,
     "ping_everyone": False, "ping_important_only": True,
 }
 
@@ -96,6 +109,9 @@ def _init_schema(c):
         entry REAL, mode TEXT, last_pnl REAL, last_cur REAL,
         opened_at REAL, seen INTEGER, exit_reason TEXT, attempts INTEGER, peak REAL);
     CREATE TABLE IF NOT EXISTS snap (k TEXT PRIMARY KEY, v TEXT, at REAL);
+    CREATE TABLE IF NOT EXISTS calls (
+        ticker TEXT PRIMARY KEY, side TEXT, price REAL, asset TEXT,
+        made_at TEXT, result TEXT, announced INTEGER);
     CREATE TABLE IF NOT EXISTS elog (
         id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL, src TEXT, msg TEXT);
     """)
@@ -182,7 +198,7 @@ MACHINE_ID = os.environ.get("FLY_MACHINE_ID", "local")
 ENGINE_ID = f"{MACHINE_ID}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
 STATE_KEY = os.environ.get("STATE_KEY", "kalshi_bot_state_v1")
 LOCK_KEY = STATE_KEY + ":engine_lock"
-STATE_TABLES = ["trades", "signals", "blocked", "meta", "alerts", "held"]
+STATE_TABLES = ["trades", "signals", "blocked", "meta", "alerts", "held", "calls"]
 VOLATILE_META = {"last_tick", "engine_started", "balance", "resolve_note", "last_backup",
                  "engine_owner", "engine_hb", "remote_error"}
 _remote_ready = False
@@ -190,12 +206,12 @@ _last_push_hash, _last_push_at = None, 0.0
 
 
 def remote_on():
-    return bool(os.environ.get("UPSTASH_REDIS_REST_URL") and os.environ.get("UPSTASH_REDIS_REST_TOKEN"))
+    return bool(env("UPSTASH_REDIS_REST_URL") and env("UPSTASH_REDIS_REST_TOKEN"))
 
 
 def remote_cmd(cmd):
-    r = requests.post(os.environ["UPSTASH_REDIS_REST_URL"].rstrip("/"), json=cmd,
-                      headers={"Authorization": "Bearer " + os.environ["UPSTASH_REDIS_REST_TOKEN"]},
+    r = requests.post(env("UPSTASH_REDIS_REST_URL").rstrip("/"), json=cmd,
+                      headers={"Authorization": "Bearer " + env("UPSTASH_REDIS_REST_TOKEN")},
                       timeout=10)
     if r.status_code >= 400:
         raise RuntimeError(f"Upstash {r.status_code}: {r.text[:150]}")
@@ -471,7 +487,7 @@ _key = None
 def _private_key():
     global _key
     if _key is None:
-        pem = os.environ.get("KALSHI_PRIVATE_KEY_PEM", "").replace("\\n", "\n")
+        pem = env("KALSHI_PRIVATE_KEY_PEM").replace("\\n", "\n")
         _key = serialization.load_pem_private_key(pem.encode(), password=None)
     return _key
 
@@ -488,7 +504,7 @@ def kalshi_headers(method, path):
     ts = str(int(time.time() * 1000))
     msg = f"{ts}{method}{path.split('?')[0]}".encode()
     return {
-        "KALSHI-ACCESS-KEY": os.environ.get("KALSHI_KEY_ID", ""),
+        "KALSHI-ACCESS-KEY": env("KALSHI_KEY_ID"),
         "KALSHI-ACCESS-TIMESTAMP": ts,
         "KALSHI-ACCESS-SIGNATURE": base64.b64encode(_sign(msg)).decode(),
         "Content-Type": "application/json",
@@ -689,7 +705,7 @@ def get_candles(asset, product, S):
 def coinglass_funding(asset):
     """Average perpetual funding rate across exchanges (needs a paid COINGLASS_API_KEY). Untested schema:
     anything unexpected just disables this source."""
-    key = os.environ.get("COINGLASS_API_KEY", "")
+    key = env("COINGLASS_API_KEY")
     if not key:
         return None
 
@@ -1230,7 +1246,7 @@ def size_for(S, d, bal):
 # Discord
 # ---------------------------------------------------------------------
 def webhook_url(S):
-    return (os.environ.get("DISCORD_WEBHOOK_URL") or S.get("discord_webhook") or "").strip()
+    return env("DISCORD_WEBHOOK_URL") or clean_val(S.get("discord_webhook") or "")
 
 
 def send_discord(S, text, important=False):
@@ -1240,8 +1256,14 @@ def send_discord(S, text, important=False):
     if not url or not S.get("discord_on", True):
         return False
     ping = bool(S.get("ping_everyone")) and (important or not S.get("ping_important_only", True))
+    body = text[:1700]
+    if S.get("record_footer", True):
+        try:
+            body += "\n" + record_line()
+        except Exception:
+            pass
     try:
-        r = requests.post(url, json={"content": ("@everyone " + text)[:1900] if ping else text[:1900],
+        r = requests.post(url, json={"content": ("@everyone " + body) if ping else body,
                                      "username": "Kalshi Bot",
                                      "allowed_mentions": {"parse": ["everyone"] if ping else []}}, timeout=6)
         if r.status_code not in (200, 204):
@@ -1253,14 +1275,35 @@ def send_discord(S, text, important=False):
         return False
 
 
+def arrow(side):
+    return "⬆️" if side == "yes" else "⬇️"
+
+
+def dir_word(side):
+    return "UP" if side == "yes" else "DOWN"
+
+
 def side_label(side):
-    return "YES (price UP)" if side == "yes" else "NO (price DOWN)"
+    return f"{arrow(side)} {dir_word(side)} (Kalshi {side.upper()})"
+
+
+def call_record():
+    """(correct, total) over every BUY/SCALP call whose market has settled."""
+    r = dbq("SELECT COUNT(*), COALESCE(SUM(CASE WHEN side = result THEN 1 ELSE 0 END), 0) "
+            "FROM calls WHERE result IS NOT NULL")[0]
+    return int(r[1]), int(r[0])
+
+
+def record_line():
+    ok, n = call_record()
+    return f"🎯 Bot record: {ok}/{n} correct"
 
 
 def msg_buy(S, d, n, add=False):
     auto = S["auto_trade"]
-    head = "➕ **ADD to winner:" if add else "🟢 **BUY"
-    return (f"{head} {side_label(d['side'])} · {d['asset']}** at **{d['cost'] * 100:.0f}%**\n"
+    head = "➕ **ADD to winner:" if add else "**BUY"
+    return (f"{arrow(d['side'])} {head} {dir_word(d['side'])} · {d['asset']}** (Kalshi {d['side'].upper()}) "
+            f"at **{d['cost'] * 100:.0f}%**\n"
             f"🧠 Brains: {d.get('agree_n', '?')}/{d.get('avail_n', '?')} agree\n"
             f"Model {d['adj'] * 100:.0f}% vs Kalshi {d['mid'] * 100:.0f}% · edge {d['edge'] * 100:.1f}% · "
             f"{fmt_secs(d['secs'])} left\n"
@@ -1271,7 +1314,7 @@ def msg_buy(S, d, n, add=False):
 
 def msg_scalp(S, d, n):
     c = d["cost"] * 100
-    return (f"⚡ **SCALP {side_label(d['side'])} · {d['asset']}**\n"
+    return (f"{arrow(d['side'])} **SCALP {dir_word(d['side'])} · {d['asset']}** (Kalshi {d['side'].upper()})\n"
             f"Buy at **{c:.0f}%** → sell at **{c + S['scalp_tp']:.0f}%** · "
             f"cut losses at **{c - S['scalp_sl']:.0f}%**\n"
             f"Edge {d['edge'] * 100:.1f}% · {fmt_secs(d['secs'])} left · ~{n} contract(s)\n"
@@ -1280,7 +1323,7 @@ def msg_scalp(S, d, n):
 
 def msg_wait(S, d):
     reason = "; ".join(d["why"]) if d["why"] else "no edge"
-    return (f"⏳ **WAIT · {d['asset']}**: {reason}\n"
+    return (f"✋ **WAIT · {d['asset']}**: {reason}\n"
             f"Model {d['adj'] * 100:.0f}% vs Kalshi {d['mid'] * 100:.0f}% · {fmt_secs(d['secs'])} left")
 
 
@@ -1302,12 +1345,21 @@ def exit_kind(status, pnl):
 
 
 def msg_exit(S, kind, pos):
-    head = "💰 **CASH OUT" if kind == "CASH" else "🔴 **CUT LOSSES"
+    head = "💲 **CASH OUT" if kind == "CASH" else "⚠️ **CUT LOSSES"
     tail = ("🤖 Selling automatically." if S["auto_trade"]
             else "👤 Alert only: sell it yourself on Kalshi.")
     return (f"{head} {pos['side'].upper()} · {pos['asset']}** at ~{pos['current'] * 100:.0f}% "
             f"({pos['pnl'] * 100:+.1f}%)\n"
             f"Reason: {REASONS.get(pos['status'], pos['status'])} · {fmt_secs(pos['secs_left'])} left\n{tail}")
+
+
+def msg_result(call, result):
+    """Big 🤝 for a winning call, big 🤬 for a losing one (a line starting with '# ' is a big heading)."""
+    won = call["side"] == result
+    return (f"# {'🤝' if won else '🤬'}\n"
+            f"**{'WIN' if won else 'LOSS'} · {call['asset']}**: the bot said {arrow(call['side'])} "
+            f"{dir_word(call['side'])} (Kalshi {call['side'].upper()}) at {call['price'] * 100:.0f}% · "
+            f"the market settled **{result.upper()}**")
 
 
 def msg_hold(S, pos):
@@ -1492,21 +1544,42 @@ def log_signal(d):
 _last_resolve = 0.0
 
 
-def resolve_signals():
+def announce_results(S):
+    """Send 🤝 / 🤬 once per settled call. Calls older than 2 hours are scored silently."""
+    cut = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    for t, side, price, asset, made_at, result in dbq(
+            "SELECT ticker, side, price, asset, made_at, result FROM calls "
+            "WHERE result IS NOT NULL AND announced=0"):
+        if S.get("alert_result", True) and made_at >= cut:
+            sent_ok = send_discord(S, msg_result({"side": side, "price": price, "asset": asset}, result))
+            if not sent_ok and webhook_url(S) and S.get("discord_on", True):
+                continue                              # Discord hiccup: try again next cycle
+        dbq("UPDATE calls SET announced=1 WHERE ticker=?", (t,), commit=True)
+
+
+def resolve_signals(S=None):
     global _last_resolve
     if time.time() - _last_resolve < 60:
         return
     _last_resolve = time.time()
-    for (tk,) in dbq("SELECT ticker FROM signals WHERE result IS NULL ORDER BY id LIMIT 6"):
+    S = S or get_settings()
+    rows = dbq("SELECT ticker FROM signals WHERE result IS NULL UNION "
+               "SELECT ticker FROM calls WHERE result IS NULL ORDER BY 1 LIMIT 8")
+    for (tk,) in rows:
         try:
             mk = get_market(tk, fresh=True)
             res = mk.get("result")
             meta_set("resolve_note", f"{tk}: status={mk.get('status')}, result={res!r}")
             if res in ("yes", "no"):
-                dbq("UPDATE signals SET result=? WHERE ticker=?", (res, tk), commit=True)
+                dbq("UPDATE signals SET result=? WHERE ticker=?", (res, tk))
+                dbq("UPDATE calls SET result=? WHERE ticker=?", (res, tk), commit=True)
         except Exception as e:
             meta_set("resolve_note", f"{tk}: {e}")
             elog(f"resolve {tk}", e)
+    try:
+        announce_results(S)
+    except Exception as e:
+        elog("announce", e)
 
 
 # ---------------------------------------------------------------------
@@ -1538,6 +1611,7 @@ def prune_old():
     """Keep the database (and its Upstash backup) small."""
     cut = lambda days: (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     dbq("DELETE FROM signals WHERE logged_at < ?", (cut(30),), commit=True)
+    dbq("DELETE FROM calls WHERE made_at < ?", (cut(60),), commit=True)
     old = [r[0] for r in dbq("SELECT ticker FROM blocked WHERE at < ?", (cut(3),))]
     for t in old:
         dbq("DELETE FROM meta WHERE k=?", (f"ent|{t}",))
@@ -1595,6 +1669,10 @@ def engine_tick():
                 n, _ = size_for(S, d, bal)
                 n_prev = entries_made(t)
                 kind = "SCALP" if d["mode"] == "SCALP" else "BUY"
+                if n_prev == 0:                       # the call we will be graded on when the market settles
+                    dbq("INSERT OR IGNORE INTO calls (ticker, side, price, asset, made_at, result, announced) "
+                        "VALUES (?,?,?,?,?,NULL,0)",
+                        (t, d["side"], d["cost"], asset, datetime.now(timezone.utc).isoformat()), commit=True)
                 if S["alert_scalp" if kind == "SCALP" else "alert_buy"] and should_alert(f"{t}|{kind}{n_prev}", 10 ** 9):
                     send_discord(S, msg_scalp(S, d, n) if kind == "SCALP" else msg_buy(S, d, n, add=n_prev > 0),
                                  important=True)
@@ -1606,7 +1684,7 @@ def engine_tick():
         except Exception as e:
             elog(f"entry/alerts {asset}", e)
 
-    resolve_signals()
+    resolve_signals(S)
     put_snap("sources", source_summary(S))
     global _last_prune
     if time.time() - _last_prune > 3600:
@@ -1714,7 +1792,7 @@ st.markdown("""<style>
 .foot {display:flex;justify-content:space-between;color:#5b6885;font-size:.72rem;margin-top:8px}
 </style>""", unsafe_allow_html=True)
 
-if not os.environ.get("KALSHI_KEY_ID") or not os.environ.get("KALSHI_PRIVATE_KEY_PEM"):
+if not env("KALSHI_KEY_ID") or not env("KALSHI_PRIVATE_KEY_PEM"):
     st.error("Missing secrets: set KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PEM with `fly secrets set`.")
     st.stop()
 try:
@@ -1818,6 +1896,8 @@ S["alert_wait"] = sb.toggle("WAIT alerts (once per market)", value=bool(SV["aler
 S["alert_hold"] = sb.toggle("HOLD updates", value=bool(SV["alert_hold"]))
 S["alert_cash"] = sb.toggle("CASH OUT alerts", value=bool(SV["alert_cash"]))
 S["alert_cut"] = sb.toggle("CUT LOSSES alerts", value=bool(SV["alert_cut"]))
+S["alert_result"] = sb.toggle("WIN / LOSS results (🤝 / 🤬 when a market settles)", value=bool(SV["alert_result"]))
+S["record_footer"] = sb.toggle("Bot record (x/x correct) at the bottom of each message", value=bool(SV["record_footer"]))
 S["hold_every"] = sb.slider("HOLD update every (sec)", 60, 600, _i("hold_every"), step=30)
 if sb.button("Send test alert (pings if @everyone is on)"):
     if send_discord(S, "✅ Test alert from your Kalshi bot. Alerts are working.", important=True):
@@ -2069,7 +2149,7 @@ def health_panel(now):
         for name, v in sorted(srcs.items()):
             parts.append(f"{'🟢' if v['ok'] else '🔴'} {name}" + (f" ({v['err'][:40]})" if v.get("err") and not v["ok"] else ""))
         st.caption("Data sources: " + " · ".join(parts))
-    if S["src_coinglass"] and not os.environ.get("COINGLASS_API_KEY"):
+    if S["src_coinglass"] and not env("COINGLASS_API_KEY"):
         st.caption("CoinGlass is switched on but no COINGLASS_API_KEY secret is set, so it is skipped (it is a paid API).")
 
 
@@ -2105,7 +2185,7 @@ def dashboard():
         f'<div class="stats"><div class="stat"><div class="l">Balance</div><div class="v">${bal:,.2f}</div>'
         f'<div class="s">today ${today:+.2f} · cap -${S["daily_loss_cap"]:.2f}</div></div>'
         f'<div class="stat"><div class="l">Win rate (bot trades)</div><div class="v">{(wins / n * 100) if n else 0:.0f}%</div>'
-        f'<div class="s">{int(wins)} W / {n - int(wins)} L</div></div>'
+        f'<div class="s">{int(wins)} W / {n - int(wins)} L · calls {call_record()[0]}/{call_record()[1]}</div></div>'
         f'<div class="stat"><div class="l">Avg result / trade</div><div class="v">{avg * 100:+.1f}%</div></div>'
         f'<div class="stat"><div class="l">Open positions</div><div class="v">{len(positions)}</div></div>'
         f'<div class="stat"><div class="l">Skill check (lower = better)</div><div class="v">{skill}</div>'
@@ -2236,6 +2316,8 @@ def accuracy_panel():
         rr = [r for r in rows if r[idx] is not None]
         col.metric(label, f"{sum((r[idx] - y(r)) ** 2 for r in rr) / len(rr):.3f}" if rr else "n/a",
                    f"{len(rr)} markets" if rr else None, delta_color="off")
+    ok_, tot_ = call_record()
+    st.write(f"The bot's BUY / SCALP calls: **{ok_}/{tot_}** correct")
     hyp = [r for r in rows if r[4]]
     if hyp:
         pnl, wins = 0.0, 0
