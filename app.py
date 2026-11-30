@@ -44,11 +44,11 @@ ASSETS = {
 MIN_PRICE = 0.12          # never buy contracts cheaper than 12% (lottery tickets)
 SCALP_MAX_PRICE = 0.92    # never buy anything above this
 MAX_SECS = 680            # don't enter too early
-TICK_SECONDS = 10         # engine cycle
+TICK_SECONDS = 5          # engine cycle
 LOG_WINDOW = (60, 300)    # a market is logged when it has between these many seconds left
 
 DEFAULTS = {
-    "auto_trade": False,
+    "auto_trade": True, "auto_on_boot": True,
     # entry
     "min_edge": 2, "min_secs_left": 91, "safe_max_price": 85,
     "scalp_on": False, "scalp_tp": 6, "scalp_sl": 6,
@@ -73,7 +73,11 @@ DEFAULTS = {
     # assets / display
     "assets": ["BTC", "ETH", "SOL"], "show_tv": False,
     # discord
-    "discord_on": True, "discord_webhook": "",
+    "discord_on": True, "discord_webhook": "", "owner_webhook": "",
+    # public "calls only" feed (independent of the automated trader's edge / stop-loss settings)
+    "calls_on": True, "call_every": 15, "call_conf": 60, "call_brains": 2, "call_min_secs": 90,
+    "call_max_price": 85, "call_tp": 15, "call_sl": 20, "call_board": True,
+    "call_msg_hold": False, "call_msg_wait": False, "call_details": False,
     "alert_buy": True, "alert_scalp": True, "alert_wait": True,
     "alert_hold": True, "alert_cash": True, "alert_cut": True, "hold_every": 180,
     "alert_result": True, "record_footer": True,
@@ -111,14 +115,18 @@ def _init_schema(c):
     CREATE TABLE IF NOT EXISTS snap (k TEXT PRIMARY KEY, v TEXT, at REAL);
     CREATE TABLE IF NOT EXISTS calls (
         ticker TEXT PRIMARY KEY, side TEXT, price REAL, asset TEXT,
-        made_at TEXT, result TEXT, announced INTEGER);
+        made_at TEXT, result TEXT, announced INTEGER,
+        peak REAL, state TEXT, exit_price REAL, exit_kind TEXT);
     CREATE TABLE IF NOT EXISTS elog (
         id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL, src TEXT, msg TEXT);
     """)
-    for table, col in (("signals", "b_math"), ("signals", "b_chart"), ("signals", "b_flow"), ("held", "peak")):
+    for table, col, typ in (("signals", "b_math", "REAL"), ("signals", "b_chart", "REAL"),
+                            ("signals", "b_flow", "REAL"), ("held", "peak", "REAL"),
+                            ("calls", "peak", "REAL"), ("calls", "state", "TEXT"),
+                            ("calls", "exit_price", "REAL"), ("calls", "exit_kind", "TEXT")):
         have = [r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()]
         if col not in have:
-            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} REAL")
+            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
     c.commit()
 
 
@@ -1245,19 +1253,23 @@ def size_for(S, d, bal):
 # ---------------------------------------------------------------------
 # Discord
 # ---------------------------------------------------------------------
-def webhook_url(S):
+def webhook_url(S, channel="public"):
+    """public = the calls-only channel for your server, owner = your private channel with all the detail."""
+    if channel == "owner":
+        return env("DISCORD_OWNER_WEBHOOK_URL") or clean_val(S.get("owner_webhook") or "")
     return env("DISCORD_WEBHOOK_URL") or clean_val(S.get("discord_webhook") or "")
 
 
-def send_discord(S, text, important=False):
-    """important=True for BUY / SCALP / CASH OUT / CUT LOSSES / failures. @everyone is only added when the
-    toggle is on (and, if 'important only' is on, only for important alerts)."""
-    url = webhook_url(S)
+def send_discord(S, text, important=False, channel="owner"):
+    """channel='public' is the calls feed (can @everyone and shows the record footer);
+    channel='owner' is your private channel (never pings). important=True for BUY / SCALP / CASH OUT / CUT LOSSES."""
+    url = webhook_url(S, channel)
     if not url or not S.get("discord_on", True):
         return False
-    ping = bool(S.get("ping_everyone")) and (important or not S.get("ping_important_only", True))
+    public = channel == "public"
+    ping = public and bool(S.get("ping_everyone")) and (important or not S.get("ping_important_only", True))
     body = text[:1700]
-    if S.get("record_footer", True):
+    if public and S.get("record_footer", True):
         try:
             body += "\n" + record_line()
         except Exception:
@@ -1272,6 +1284,40 @@ def send_discord(S, text, important=False):
         return True
     except Exception as e:
         elog("discord", e)
+        return False
+
+
+def board_update(S, lines):
+    """One 'Live calls' message that is EDITED in place every cycle (no spam, no new notification)."""
+    url = webhook_url(S, "public")
+    if not url or not S.get("discord_on", True):
+        return False
+    body = "**Live calls**\n" + "\n".join(lines) + f"\n_updated {datetime.now(timezone.utc).strftime('%H:%M:%S')} UTC_"
+    if S.get("record_footer", True):
+        body += "\n" + record_line()
+    payload = {"content": body, "allowed_mentions": {"parse": []}}
+    base = url.split("?")[0]
+    try:
+        mid = meta_get("board_msg_id")
+        if mid:
+            r = requests.patch(f"{base}/messages/{mid}", json=payload, timeout=6)
+            if r.status_code == 200:
+                return True
+            if r.status_code != 404:
+                elog("discord board", f"{r.status_code}: {r.text[:100]}")
+                return False
+            meta_set("board_msg_id", "")             # the message was deleted: post a fresh one below
+        r = requests.post(url, params={"wait": "true"}, json=dict(payload, username="Kalshi Bot"), timeout=6)
+        if r.status_code in (200, 204):
+            try:
+                meta_set("board_msg_id", r.json().get("id", ""))
+            except Exception:
+                pass
+            return True
+        elog("discord board", f"{r.status_code}: {r.text[:100]}")
+        return False
+    except Exception as e:
+        elog("discord board", e)
         return False
 
 
@@ -1296,7 +1342,7 @@ def call_record():
 
 def record_line():
     ok, n = call_record()
-    return f"🎯 Bot record: {ok}/{n} correct"
+    return f"🎯 Record: {ok}/{n}"
 
 
 def msg_buy(S, d, n, add=False):
@@ -1353,13 +1399,22 @@ def msg_exit(S, kind, pos):
             f"Reason: {REASONS.get(pos['status'], pos['status'])} · {fmt_secs(pos['secs_left'])} left\n{tail}")
 
 
-def msg_result(call, result):
+def msg_result(call, result, details=False):
     """Big 🤝 for a winning call, big 🤬 for a losing one (a line starting with '# ' is a big heading)."""
     won = call["side"] == result
-    return (f"# {'🤝' if won else '🤬'}\n"
-            f"**{'WIN' if won else 'LOSS'} · {call['asset']}**: the bot said {arrow(call['side'])} "
-            f"{dir_word(call['side'])} (Kalshi {call['side'].upper()}) at {call['price'] * 100:.0f}% · "
-            f"the market settled **{result.upper()}**")
+    extra = (f" · {arrow(call['side'])} {dir_word(call['side'])} at {call['price'] * 100:.0f}%, "
+             f"settled {result.upper()}") if details else ""
+    return f"# {'🤝' if won else '🤬'}\n**{'WIN' if won else 'LOSS'} · {call['asset']}**{extra}"
+
+
+CALL_LABEL = {"UP": ("⬆️", "UP"), "DOWN": ("⬇️", "DOWN"), "WAIT": ("✋", "WAIT"), "HOLD": ("✋", "HOLD"),
+              "CASH": ("💲", "CASH OUT"), "CUT": ("⚠️", "CUT LOSSES")}
+CALL_KALSHI_LOCK = 0.75          # never call against Kalshi when it is at least this sure
+
+
+def call_line(asset, state, extra=""):
+    e, w = CALL_LABEL[state]
+    return f"{e} **{asset} · {w}**{extra}"
 
 
 def msg_hold(S, pos):
@@ -1551,7 +1606,8 @@ def announce_results(S):
             "SELECT ticker, side, price, asset, made_at, result FROM calls "
             "WHERE result IS NOT NULL AND announced=0"):
         if S.get("alert_result", True) and made_at >= cut:
-            sent_ok = send_discord(S, msg_result({"side": side, "price": price, "asset": asset}, result))
+            sent_ok = send_discord(S, msg_result({"side": side, "price": price, "asset": asset}, result,
+                                                 S.get("call_details", False)), channel="public")
             if not sent_ok and webhook_url(S) and S.get("discord_on", True):
                 continue                              # Discord hiccup: try again next cycle
         dbq("UPDATE calls SET announced=1 WHERE ticker=?", (t,), commit=True)
@@ -1585,6 +1641,106 @@ def resolve_signals(S=None):
 # ---------------------------------------------------------------------
 # One engine cycle
 # ---------------------------------------------------------------------
+# ---------------------------------------------------------------------
+# The calls feed for your Discord server. It has its OWN settings (confidence, brains, time, price,
+# cash-out and cut-loss levels) and ignores the automated trader's edge / stop-loss / bet settings.
+# ---------------------------------------------------------------------
+_last_call_cycle = 0.0
+
+
+def caller_new(S, d):
+    """(side, cost) if the bot would call UP/DOWN on this market right now, else None."""
+    p = d["adj"]
+    side = "yes" if p >= 0.5 else "no"
+    ya, yb = d["yes_ask"], d["yes_bid"]
+    cost = ya if side == "yes" else ((1 - yb) if yb is not None else None)
+    if cost is None:
+        return None
+    ds = 1 if side == "yes" else -1
+    avail = [k for k, v in d["brains"].items() if v is not None]
+    need = min(int(S["call_brains"]), len(avail))
+    agree = sum(1 for k in avail if d["bvotes"].get(k) == ds)
+    kal = "yes" if d["mid"] >= 0.5 else "no"
+    against_kalshi = side != kal and max(d["mid"], 1 - d["mid"]) >= CALL_KALSHI_LOCK
+    if (max(p, 1 - p) >= S["call_conf"] / 100.0 and S["call_min_secs"] <= d["secs"] <= MAX_SECS
+            and MIN_PRICE <= cost <= S["call_max_price"] / 100.0 and agree >= need and not against_kalshi):
+        return side, cost
+    return None
+
+
+def caller_exit(S, side, entry, peak, d):
+    """HOLD / CASH / CUT for a call we gave out. Returns (action, pnl, new_peak)."""
+    bid = d["yes_bid"] if side == "yes" else ((1 - d["yes_ask"]) if d["yes_ask"] is not None else None)
+    if bid is None or not entry:
+        return "HOLD", 0.0, peak
+    peak = max(peak or bid, bid)
+    pnl = (bid - entry) / entry
+    p_side = d["adj"] if side == "yes" else 1 - d["adj"]
+    flip, secs = 1 - p_side, d["secs"]
+    if bid >= 0.95 or pnl >= S["call_tp"] / 100.0:
+        return "CASH", pnl, peak
+    if peak >= entry + 0.10 and peak - bid >= 0.06:          # price fell back from its high
+        return "CASH", pnl, peak
+    if pnl <= -S["call_sl"] / 100.0:
+        return "CUT", pnl, peak
+    if flip >= 0.60:
+        return ("CASH" if pnl > 0 else "CUT"), pnl, peak
+    if flip >= 0.50 and pnl > 0:
+        return "CASH", pnl, peak
+    if secs < 60 and pnl > 0 and p_side < 0.85:
+        return "CASH", pnl, peak
+    if secs < 45 and pnl <= 0 and p_side < 0.5 and bid > 0.05:
+        return "CUT", pnl, peak
+    return "HOLD", pnl, peak
+
+
+def caller_cycle(S, A):
+    if not S.get("calls_on", True):
+        return
+    lines, det = [], bool(S.get("call_details"))
+    for asset in S["assets"]:
+        d = A.get(asset)
+        if d is None:
+            continue
+        state, extra = "WAIT", ""
+        if "err" not in d:
+            t = d["ticker"]
+            row = dbq("SELECT side, price, peak, state FROM calls WHERE ticker=?", (t,))
+            if not row:
+                pick = caller_new(S, d)
+                if pick:
+                    side, cost = pick
+                    bid = d["yes_bid"] if side == "yes" else (1 - d["yes_ask"] if d["yes_ask"] is not None else cost)
+                    dbq("INSERT OR IGNORE INTO calls (ticker, side, price, asset, made_at, result, announced, "
+                        "peak, state) VALUES (?,?,?,?,?,NULL,0,?,'open')",
+                        (t, side, cost, asset, datetime.now(timezone.utc).isoformat(), bid), commit=True)
+                    state = "UP" if side == "yes" else "DOWN"
+                    send_discord(S, call_line(asset, state, f" · {cost * 100:.0f}% · {fmt_secs(d['secs'])} left"
+                                              if det else ""), important=True, channel="public")
+                elif S.get("call_msg_wait") and LOG_WINDOW[0] < d["secs"] < LOG_WINDOW[1] \
+                        and should_alert(f"{t}|CALLWAIT", 10 ** 9):
+                    send_discord(S, call_line(asset, "WAIT"), channel="public")
+            else:
+                side, entry, peak, cstate = row[0]
+                if cstate == "open":
+                    act, pnl, new_peak = caller_exit(S, side, entry, peak, d)
+                    if act in ("CASH", "CUT"):
+                        bid = d["yes_bid"] if side == "yes" else (1 - d["yes_ask"] if d["yes_ask"] is not None else None)
+                        dbq("UPDATE calls SET state='closed', exit_price=?, exit_kind=?, peak=? WHERE ticker=?",
+                            (bid, act, new_peak, t), commit=True)
+                        send_discord(S, call_line(asset, act, f" · {pnl * 100:+.0f}%" if det else ""),
+                                     important=True, channel="public")
+                    else:
+                        dbq("UPDATE calls SET peak=? WHERE ticker=?", (new_peak, t), commit=True)
+                        state, extra = "HOLD", f" ({arrow(side)} {dir_word(side)})"
+                        if S.get("call_msg_hold") and should_alert(f"{t}|CALLHOLD", S["hold_every"]):
+                            send_discord(S, call_line(asset, "HOLD", extra), channel="public")
+        put_snap(f"call:{asset}", {"state": state, "at": time.time()})
+        lines.append(call_line(asset, state, extra))
+    if S.get("call_board", True) and lines:
+        board_update(S, lines)
+
+
 def try_enter(S, d, bal):
     n, stake = size_for(S, d, bal)
     if n <= 0 or (bal or 0) < 2:
@@ -1669,10 +1825,6 @@ def engine_tick():
                 n, _ = size_for(S, d, bal)
                 n_prev = entries_made(t)
                 kind = "SCALP" if d["mode"] == "SCALP" else "BUY"
-                if n_prev == 0:                       # the call we will be graded on when the market settles
-                    dbq("INSERT OR IGNORE INTO calls (ticker, side, price, asset, made_at, result, announced) "
-                        "VALUES (?,?,?,?,?,NULL,0)",
-                        (t, d["side"], d["cost"], asset, datetime.now(timezone.utc).isoformat()), commit=True)
                 if S["alert_scalp" if kind == "SCALP" else "alert_buy"] and should_alert(f"{t}|{kind}{n_prev}", 10 ** 9):
                     send_discord(S, msg_scalp(S, d, n) if kind == "SCALP" else msg_buy(S, d, n, add=n_prev > 0),
                                  important=True)
@@ -1684,6 +1836,13 @@ def engine_tick():
         except Exception as e:
             elog(f"entry/alerts {asset}", e)
 
+    global _last_call_cycle
+    if time.time() - _last_call_cycle >= S["call_every"] - 0.5:
+        _last_call_cycle = time.time()
+        try:
+            caller_cycle(S, A)
+        except Exception as e:
+            elog("calls", e)
     resolve_signals(S)
     put_snap("sources", source_summary(S))
     global _last_prune
@@ -1708,6 +1867,14 @@ def worker_loop():
     except Exception:
         boots = []
     meta_set("boots", json.dumps((boots + [time.time()])[-30:]))
+    try:
+        S0 = get_settings()
+        if S0.get("auto_on_boot", True) and not S0.get("auto_trade"):
+            S0["auto_trade"] = True
+            save_settings(S0)
+            send_discord(S0, "🔁 The bot restarted and switched Auto Trade back ON.", channel="owner")
+    except Exception as e:
+        elog("auto_on_boot", e)
     while True:
         t0 = time.time()
         if not claim_engine():
@@ -1824,6 +1991,7 @@ sb = st.sidebar
 sb.title("Settings")
 S = {}
 S["auto_trade"] = sb.toggle("Auto Trade (OFF = alerts only)", value=bool(SV["auto_trade"]))
+S["auto_on_boot"] = sb.toggle("Switch Auto Trade back ON after every restart", value=bool(SV["auto_on_boot"]))
 
 sb.subheader("Entry rules")
 S["min_edge"] = sb.slider("Minimum edge after fees (%)", 1, 15, _i("min_edge"))
@@ -1883,27 +2051,49 @@ S["trail_on"] = sb.toggle("Trailing stop", value=bool(SV["trail_on"]))
 S["trail_start"] = sb.slider("Trailing stop starts after a gain of (points)", 5, 25, _i("trail_start"))
 S["trail_back"] = sb.slider("Cash out if price falls back from its high by (points)", 3, 15, _i("trail_back"))
 
-sb.subheader("Discord alerts")
-S["discord_on"] = sb.toggle("Send Discord alerts", value=bool(SV["discord_on"]))
-S["discord_webhook"] = sb.text_input("Webhook URL (or set the DISCORD_WEBHOOK_URL secret)",
+sb.subheader("Discord calls (your server: calls only)")
+S["discord_on"] = sb.toggle("Send Discord messages", value=bool(SV["discord_on"]))
+S["discord_webhook"] = sb.text_input("Calls channel webhook (or the DISCORD_WEBHOOK_URL secret)",
                                      value=SV["discord_webhook"], type="password")
-S["ping_everyone"] = sb.toggle("@everyone on alerts", value=bool(SV["ping_everyone"]))
-S["ping_important_only"] = sb.toggle("...only for BUY / SCALP / CASH OUT / CUT LOSSES (not HOLD / WAIT)",
+S["calls_on"] = sb.toggle("Post calls (⬆️ UP / ⬇️ DOWN / ✋ HOLD / ✋ WAIT / 💲 CASH OUT / ⚠️ CUT LOSSES)",
+                          value=bool(SV["calls_on"]))
+S["call_every"] = sb.slider("Update the calls every (sec)", 10, 60, _i("call_every"), step=5)
+S["call_board"] = sb.toggle("One live message that updates itself (no spam)", value=bool(SV["call_board"]))
+S["call_conf"] = sb.slider("Call UP / DOWN only when the bot is at least this sure (%)", 55, 90, _i("call_conf"))
+S["call_brains"] = sb.slider("Brains that must agree before a call", 1, 3, _i("call_brains"))
+S["call_min_secs"] = sb.slider("No new calls with less than (sec) left", 30, 300, _i("call_min_secs"))
+S["call_max_price"] = sb.slider("No call if the contract costs more than (%)", 55, 95, _i("call_max_price"))
+S["call_tp"] = sb.slider("Call CASH OUT when a call is up (%)", 5, 40, _i("call_tp"))
+S["call_sl"] = sb.slider("Call CUT LOSSES when a call is down (%)", 5, 40, _i("call_sl"))
+S["call_msg_hold"] = sb.toggle("Also post HOLD as its own message", value=bool(SV["call_msg_hold"]))
+S["call_msg_wait"] = sb.toggle("Also post WAIT as its own message (once per market)", value=bool(SV["call_msg_wait"]))
+S["call_details"] = sb.toggle("Add price / time left / result % to the calls", value=bool(SV["call_details"]))
+S["ping_everyone"] = sb.toggle("@everyone on calls", value=bool(SV["ping_everyone"]))
+S["ping_important_only"] = sb.toggle("...only for UP / DOWN / CASH OUT / CUT LOSSES (not HOLD / WAIT)",
                                      value=bool(SV["ping_important_only"]))
-S["alert_buy"] = sb.toggle("BUY alerts", value=bool(SV["alert_buy"]))
+S["alert_result"] = sb.toggle("🤝 / 🤬 when a market settles", value=bool(SV["alert_result"]))
+S["record_footer"] = sb.toggle("Record (x/x) at the bottom of each message", value=bool(SV["record_footer"]))
+if sb.button("Send test to the calls channel"):
+    if send_discord(S, "✅ Test: the calls channel is working.", important=True, channel="public"):
+        sb.success("Sent. Check your calls channel.")
+    else:
+        sb.error("Could not send. Check the webhook URL and that messages are on.")
+
+sb.subheader("Private alerts (full detail, just for me)")
+S["owner_webhook"] = sb.text_input("Private channel webhook (or the DISCORD_OWNER_WEBHOOK_URL secret)",
+                                   value=SV["owner_webhook"], type="password")
+S["alert_buy"] = sb.toggle("BUY alerts (with edge, brains, plan)", value=bool(SV["alert_buy"]))
 S["alert_scalp"] = sb.toggle("SCALP alerts (buy at x%, sell at x%)", value=bool(SV["alert_scalp"]))
 S["alert_wait"] = sb.toggle("WAIT alerts (once per market)", value=bool(SV["alert_wait"]))
 S["alert_hold"] = sb.toggle("HOLD updates", value=bool(SV["alert_hold"]))
 S["alert_cash"] = sb.toggle("CASH OUT alerts", value=bool(SV["alert_cash"]))
 S["alert_cut"] = sb.toggle("CUT LOSSES alerts", value=bool(SV["alert_cut"]))
-S["alert_result"] = sb.toggle("WIN / LOSS results (🤝 / 🤬 when a market settles)", value=bool(SV["alert_result"]))
-S["record_footer"] = sb.toggle("Bot record (x/x correct) at the bottom of each message", value=bool(SV["record_footer"]))
 S["hold_every"] = sb.slider("HOLD update every (sec)", 60, 600, _i("hold_every"), step=30)
-if sb.button("Send test alert (pings if @everyone is on)"):
-    if send_discord(S, "✅ Test alert from your Kalshi bot. Alerts are working.", important=True):
-        sb.success("Sent. Check your Discord channel.")
+if sb.button("Send test to my private channel"):
+    if send_discord(S, "✅ Test: your private channel is working.", channel="owner"):
+        sb.success("Sent. Check your private channel.")
     else:
-        sb.error("Could not send. Check the webhook URL and that alerts are on.")
+        sb.error("Could not send. Check the private webhook URL and that messages are on.")
 
 sb.subheader("Assets")
 S["assets"] = sb.multiselect("Assets", list(ASSETS.keys()), default=[a for a in SV["assets"] if a in ASSETS])
@@ -2141,8 +2331,10 @@ def health_panel(now):
                    "for out-of-memory kills or crashes (or many deploys).")
     st.caption(f"Engine {'running' if age is not None and age <= 60 else 'not running'}"
                + (f" · last cycle {age:.0f}s ago" if age is not None else "")
-               + f" · {len(boots)} start(s) in 24h{memtxt} · Discord "
-               + ("on" if webhook_url(S) and S["discord_on"] else "off") + (f" · {persist}" if persist else ""))
+               + f" · {len(boots)} start(s) in 24h{memtxt} · Discord calls "
+               + ("on" if webhook_url(S, "public") and S["discord_on"] else "off") + " / private "
+               + ("on" if webhook_url(S, "owner") and S["discord_on"] else "off")
+               + (f" · {persist}" if persist else ""))
     srcs, _ = get_snap("sources")
     if srcs:
         parts = []
@@ -2204,6 +2396,9 @@ def dashboard():
                 continue
             mine = [p for p in positions if p.get("asset") == asset]
             st.markdown(card(d, now, mine), unsafe_allow_html=True)
+            cs, _cat = get_snap(f"call:{asset}")
+            if cs and cs.get("state") in CALL_LABEL:
+                st.caption(f"Discord call right now: {CALL_LABEL[cs['state']][0]} {CALL_LABEL[cs['state']][1]}")
             if "err" not in d:
                 logged = dbq("SELECT 1 FROM signals WHERE ticker=?", (d["ticker"],))
                 secs = max(0, d["close_ts"] - now)
