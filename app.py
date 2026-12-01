@@ -70,6 +70,7 @@ DEFAULTS = {
     "take_profit": 20, "stop_loss": -20, "force_close": 40,
     "flip_exit": 31, "profit_lock": 45, "min_hold": 20,
     "trail_on": True, "trail_start": 10, "trail_back": 6,
+    "manage_manual": False, "manual_alerts": True,
     # assets / display
     "assets": ["BTC", "ETH", "SOL"], "show_tv": False,
     # discord
@@ -111,19 +112,21 @@ def _init_schema(c):
     CREATE TABLE IF NOT EXISTS held (
         ticker TEXT PRIMARY KEY, asset TEXT, side TEXT, count INTEGER,
         entry REAL, mode TEXT, last_pnl REAL, last_cur REAL,
-        opened_at REAL, seen INTEGER, exit_reason TEXT, attempts INTEGER, peak REAL);
+        opened_at REAL, seen INTEGER, exit_reason TEXT, attempts INTEGER, peak REAL, manual INTEGER);
     CREATE TABLE IF NOT EXISTS snap (k TEXT PRIMARY KEY, v TEXT, at REAL);
     CREATE TABLE IF NOT EXISTS calls (
         ticker TEXT PRIMARY KEY, side TEXT, price REAL, asset TEXT,
         made_at TEXT, result TEXT, announced INTEGER,
-        peak REAL, state TEXT, exit_price REAL, exit_kind TEXT);
+        peak REAL, state TEXT, exit_price REAL, exit_kind TEXT, conf REAL, kmid REAL);
     CREATE TABLE IF NOT EXISTS elog (
         id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL, src TEXT, msg TEXT);
     """)
     for table, col, typ in (("signals", "b_math", "REAL"), ("signals", "b_chart", "REAL"),
                             ("signals", "b_flow", "REAL"), ("held", "peak", "REAL"),
                             ("calls", "peak", "REAL"), ("calls", "state", "TEXT"),
-                            ("calls", "exit_price", "REAL"), ("calls", "exit_kind", "TEXT")):
+                            ("calls", "exit_price", "REAL"), ("calls", "exit_kind", "TEXT"),
+                            ("calls", "conf", "REAL"), ("calls", "kmid", "REAL"),
+                            ("held", "manual", "INTEGER")):
         have = [r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()]
         if col not in have:
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
@@ -1168,7 +1171,11 @@ def analyse(asset, S, tv=None):
         why.append(f"Kalshi is {conf_k * 100:.0f}% sure the other way")
     proven, n_settled = bot_proven(S)
     if S["follow_kalshi"] and not proven and side != favored:
-        why.append(f"bot unproven ({n_settled}/{S['proven_min']} settled), only trading with Kalshi")
+        if n_settled >= S["proven_min"]:
+            why.append(f"Kalshi's prices have been more accurate than the model over {n_settled} markets, "
+                       "so only trading with Kalshi")
+        else:
+            why.append(f"bot unproven ({n_settled}/{S['proven_min']} settled), only trading with Kalshi")
     blk = entry_block(ticker, S)
     if blk:
         why.append(blk)
@@ -1340,6 +1347,31 @@ def call_record():
     return int(r[1]), int(r[0])
 
 
+def call_stats():
+    """Honest scorecard for the calls. Accuracy alone is not profit: what matters is the price paid."""
+    rows = dbq("SELECT side, price, result, conf, kmid FROM calls WHERE result IS NOT NULL")
+    n = len(rows)
+    if not n:
+        return None
+    wins = sum(1 for r in rows if r[0] == r[2])
+    pnl = sum(((1 - r[1]) if r[0] == r[2] else -r[1]) - fee_pc(r[1], 1) for r in rows)
+    kal = [r for r in rows if r[4] is not None]
+    kal_right = sum(1 for r in kal if (r[4] >= 0.5) == (r[2] == "yes"))
+    dis = [r for r in kal if (r[4] >= 0.5) != (r[0] == "yes")]       # the bot picked the side Kalshi did NOT favor
+    buckets = []
+    for lo, hi, label in ((0.0, 0.60, "under 60%"), (0.60, 0.65, "60-65%"), (0.65, 0.70, "65-70%"),
+                          (0.70, 0.80, "70-80%"), (0.80, 1.01, "80%+")):
+        b = [r for r in rows if r[3] is not None and lo <= r[3] < hi]
+        if b:
+            w = sum(1 for r in b if r[0] == r[2])
+            buckets.append({"bot's confidence": label, "calls": len(b), "right": w,
+                            "hit rate %": round(w / len(b) * 100), "avg price paid %": round(sum(r[1] for r in b) / len(b) * 100)})
+    return {"n": n, "wins": wins, "avg_price": sum(r[1] for r in rows) / n,
+            "breakeven": sum(r[1] + fee_pc(r[1], 1) for r in rows) / n, "pnl": pnl,
+            "kal_n": len(kal), "kal_right": kal_right,
+            "dis_n": len(dis), "dis_right": sum(1 for r in dis if r[0] == r[2]), "buckets": buckets}
+
+
 def record_line():
     ok, n = call_record()
     return f"🎯 Record: {ok}/{n}"
@@ -1392,8 +1424,11 @@ def exit_kind(status, pnl):
 
 def msg_exit(S, kind, pos):
     head = "💲 **CASH OUT" if kind == "CASH" else "⚠️ **CUT LOSSES"
-    tail = ("🤖 Selling automatically." if S["auto_trade"]
-            else "👤 Alert only: sell it yourself on Kalshi.")
+    if pos.get("manual") and not S.get("manage_manual"):
+        tail = "👤 Your own trade: the bot will NOT sell it. Sell it yourself if you want to."
+    else:
+        tail = ("🤖 Selling automatically." if S["auto_trade"]
+                else "👤 Alert only: sell it yourself on Kalshi.")
     return (f"{head} {pos['side'].upper()} · {pos['asset']}** at ~{pos['current'] * 100:.0f}% "
             f"({pos['pnl'] * 100:+.1f}%)\n"
             f"Reason: {REASONS.get(pos['status'], pos['status'])} · {fmt_secs(pos['secs_left'])} left\n{tail}")
@@ -1412,9 +1447,14 @@ CALL_LABEL = {"UP": ("⬆️", "UP"), "DOWN": ("⬇️", "DOWN"), "WAIT": ("✋"
 CALL_KALSHI_LOCK = 0.75          # never call against Kalshi when it is at least this sure
 
 
-def call_line(asset, state, extra=""):
+def call_line(asset, state, extra="", p=None):
+    """p = the bot's chance (0-1) that the market ends UP; shown as ▲72% ▼28%."""
     e, w = CALL_LABEL[state]
-    return f"{e} **{asset} · {w}**{extra}"
+    pct = ""
+    if p is not None:
+        up = int(round(p * 100))
+        pct = f" · ▲{up}% ▼{100 - up}%"
+    return f"{e} **{asset} · {w}**{extra}{pct}"
 
 
 def msg_hold(S, pos):
@@ -1423,7 +1463,8 @@ def msg_hold(S, pos):
         flip = (1 - pos["my_prob"]) * 100
         wc = f" · win chance {pos['my_prob'] * 100:.0f}% · flip chance {flip:.0f}%" + (" ⚠️ watch closely" if flip >= 30 else "")
     ent = f" (bought at {pos['entry'] * 100:.0f}%)" if pos.get("entry") else ""
-    return (f"✋ **HOLD {pos['side'].upper()} · {pos['asset']}**: {pos['pnl'] * 100:+.1f}% "
+    mine = " (your trade)" if pos.get("manual") else ""
+    return (f"✋ **HOLD {pos['side'].upper()} · {pos['asset']}**{mine}: {pos['pnl'] * 100:+.1f}% "
             f"at {pos['current'] * 100:.0f}%{ent}{wc} · {fmt_secs(pos['secs_left'])} left")
 
 
@@ -1431,7 +1472,7 @@ def msg_hold(S, pos):
 # Positions: exits, alerts, locks, trade log
 # ---------------------------------------------------------------------
 HELD_COLS = ["ticker", "asset", "side", "count", "entry", "mode", "last_pnl", "last_cur",
-             "opened_at", "seen", "exit_reason", "attempts", "peak"]
+             "opened_at", "seen", "exit_reason", "attempts", "peak", "manual"]
 
 
 def held_rows():
@@ -1505,6 +1546,7 @@ def handle_positions(S, positions, A):
         entry = p["entry"] or (row["entry"] if row and row["entry"] else None)
         mode = row["mode"] if row else "SAFE"
         opened = row["opened_at"] if row else now
+        manual = bool(row["manual"]) if row else (entries_made(t) == 0)   # not opened by the bot
         asset = (row["asset"] if row else None) or asset_from_ticker(t) or "?"
         pnl = (current - entry) / entry if entry else 0.0
         diff = (current - entry) if entry else 0.0
@@ -1518,12 +1560,12 @@ def handle_positions(S, positions, A):
         pos = {"ticker": t, "asset": asset, "side": side, "count": n, "entry": entry,
                "current": current, "pnl": pnl, "diff": diff, "my_prob": my_prob,
                "flip": (1 - my_prob) if my_prob is not None else None,
-               "secs_left": secs_left, "mode": mode, "status": None, "peak": peak}
+               "secs_left": secs_left, "mode": mode, "status": None, "peak": peak, "manual": manual}
         status = decide_exit(S, pos, secs_left, mode, now - opened, my_prob)
         pos["status"] = status
 
         attempts = row["attempts"] if row else 0
-        if status and S["auto_trade"]:
+        if status and S["auto_trade"] and (not manual or S.get("manage_manual")):
             try:
                 close_order(t, side, n, yb, ya, min(0.20, 0.02 + 0.03 * attempts))
                 attempts += 1
@@ -1535,9 +1577,12 @@ def handle_positions(S, positions, A):
 
         upsert_held({"ticker": t, "asset": asset, "side": side, "count": n, "entry": entry or 0.0,
                      "mode": mode, "last_pnl": pnl, "last_cur": current, "opened_at": opened,
-                     "seen": 1, "exit_reason": status, "attempts": attempts, "peak": peak})
+                     "seen": 1, "exit_reason": status, "attempts": attempts, "peak": peak,
+                     "manual": 1 if manual else 0})
 
-        if status:
+        if manual and not S.get("manual_alerts", True):
+            pass                                     # alerts for hand-placed trades are switched off
+        elif status:
             kind = exit_kind(status, pnl)
             if S["alert_cash" if kind == "CASH" else "alert_cut"] and should_alert(f"{t}|{kind}", 90):
                 send_discord(S, msg_exit(S, kind, pos), important=True)
@@ -1556,6 +1601,10 @@ def handle_positions(S, positions, A):
                 if S["alert_buy"]:
                     send_discord(S, f"⚠️ The buy on `{t}` did not fill (price moved). No position was opened.",
                                  important=True)
+            continue
+        if row.get("manual"):                        # your own trade: just stop tracking it, don't log it as the bot's
+            dbq("DELETE FROM held WHERE ticker=?", (t,), commit=True)
+            block_ticker(t, "closed")
             continue
         entry = row["entry"] or 0.0
         try:
@@ -1703,6 +1752,7 @@ def caller_cycle(S, A):
         if d is None:
             continue
         state, extra = "WAIT", ""
+        pp = None if "err" in d else d["adj"]
         if "err" not in d:
             t = d["ticker"]
             row = dbq("SELECT side, price, peak, state FROM calls WHERE ticker=?", (t,))
@@ -1712,14 +1762,15 @@ def caller_cycle(S, A):
                     side, cost = pick
                     bid = d["yes_bid"] if side == "yes" else (1 - d["yes_ask"] if d["yes_ask"] is not None else cost)
                     dbq("INSERT OR IGNORE INTO calls (ticker, side, price, asset, made_at, result, announced, "
-                        "peak, state) VALUES (?,?,?,?,?,NULL,0,?,'open')",
-                        (t, side, cost, asset, datetime.now(timezone.utc).isoformat(), bid), commit=True)
+                        "peak, state, conf, kmid) VALUES (?,?,?,?,?,NULL,0,?,'open',?,?)",
+                        (t, side, cost, asset, datetime.now(timezone.utc).isoformat(), bid,
+                         max(d["adj"], 1 - d["adj"]), d["mid"]), commit=True)
                     state = "UP" if side == "yes" else "DOWN"
                     send_discord(S, call_line(asset, state, f" · {cost * 100:.0f}% · {fmt_secs(d['secs'])} left"
-                                              if det else ""), important=True, channel="public")
+                                              if det else "", pp), important=True, channel="public")
                 elif S.get("call_msg_wait") and LOG_WINDOW[0] < d["secs"] < LOG_WINDOW[1] \
                         and should_alert(f"{t}|CALLWAIT", 10 ** 9):
-                    send_discord(S, call_line(asset, "WAIT"), channel="public")
+                    send_discord(S, call_line(asset, "WAIT", "", pp), channel="public")
             else:
                 side, entry, peak, cstate = row[0]
                 if cstate == "open":
@@ -1728,15 +1779,15 @@ def caller_cycle(S, A):
                         bid = d["yes_bid"] if side == "yes" else (1 - d["yes_ask"] if d["yes_ask"] is not None else None)
                         dbq("UPDATE calls SET state='closed', exit_price=?, exit_kind=?, peak=? WHERE ticker=?",
                             (bid, act, new_peak, t), commit=True)
-                        send_discord(S, call_line(asset, act, f" · {pnl * 100:+.0f}%" if det else ""),
+                        send_discord(S, call_line(asset, act, f" · {pnl * 100:+.0f}%" if det else "", pp),
                                      important=True, channel="public")
                     else:
                         dbq("UPDATE calls SET peak=? WHERE ticker=?", (new_peak, t), commit=True)
                         state, extra = "HOLD", f" ({arrow(side)} {dir_word(side)})"
                         if S.get("call_msg_hold") and should_alert(f"{t}|CALLHOLD", S["hold_every"]):
-                            send_discord(S, call_line(asset, "HOLD", extra), channel="public")
+                            send_discord(S, call_line(asset, "HOLD", extra, pp), channel="public")
         put_snap(f"call:{asset}", {"state": state, "at": time.time()})
-        lines.append(call_line(asset, state, extra))
+        lines.append(call_line(asset, state, extra, pp))
     if S.get("call_board", True) and lines:
         board_update(S, lines)
 
@@ -1759,7 +1810,7 @@ def try_enter(S, d, bal):
     if n_prev == 0:                                  # brand-new position: start tracking it
         upsert_held({"ticker": t, "asset": d["asset"], "side": d["side"], "count": n, "entry": d["cost"],
                      "mode": d["mode"], "last_pnl": 0.0, "last_cur": d["cost"], "opened_at": time.time(),
-                     "seen": 0, "exit_reason": None, "attempts": 0, "peak": d["cost"]})
+                     "seen": 0, "exit_reason": None, "attempts": 0, "peak": d["cost"], "manual": 0})
     return n * d["cost"]                             # cash committed, so later assets see less balance
 
 
@@ -2050,6 +2101,8 @@ S["min_hold"] = sb.slider("Min hold before flip exit (sec)", 0, 90, _i("min_hold
 S["trail_on"] = sb.toggle("Trailing stop", value=bool(SV["trail_on"]))
 S["trail_start"] = sb.slider("Trailing stop starts after a gain of (points)", 5, 25, _i("trail_start"))
 S["trail_back"] = sb.slider("Cash out if price falls back from its high by (points)", 3, 15, _i("trail_back"))
+S["manage_manual"] = sb.toggle("Let the bot auto-sell trades I place by hand (OFF = it leaves them alone)",
+                               value=bool(SV["manage_manual"]))
 
 sb.subheader("Discord calls (your server: calls only)")
 S["discord_on"] = sb.toggle("Send Discord messages", value=bool(SV["discord_on"]))
@@ -2082,6 +2135,7 @@ if sb.button("Send test to the calls channel"):
 sb.subheader("Private alerts (full detail, just for me)")
 S["owner_webhook"] = sb.text_input("Private channel webhook (or the DISCORD_OWNER_WEBHOOK_URL secret)",
                                    value=SV["owner_webhook"], type="password")
+S["manual_alerts"] = sb.toggle("Private alerts for trades I place by hand", value=bool(SV["manual_alerts"]))
 S["alert_buy"] = sb.toggle("BUY alerts (with edge, brains, plan)", value=bool(SV["alert_buy"]))
 S["alert_scalp"] = sb.toggle("SCALP alerts (buy at x%, sell at x%)", value=bool(SV["alert_scalp"]))
 S["alert_wait"] = sb.toggle("WAIT alerts (once per market)", value=bool(SV["alert_wait"]))
@@ -2216,7 +2270,9 @@ def pos_html(p):
         act, cls, why = "⚠️ WATCH CLOSELY", "warn", f"Flip chance is {flip * 100:.0f}%. Be ready to sell."
     else:
         act, cls, why = "✋ HOLD", "", "Holding is worth more than selling right now."
-    return f'<div class="cash {cls}" style="border-width:2px"><div class="act">{act}</div>{esc(why)}<br>{head}{pn}{bar}</div>'
+    mine = ('<div class="plan" style="text-align:left">👤 Your own trade: the bot will not sell it.</div>'
+            if p.get("manual") and not S.get("manage_manual") else "")
+    return f'<div class="cash {cls}" style="border-width:2px"><div class="act">{act}</div>{esc(why)}<br>{head}{pn}{bar}{mine}</div>'
 
 
 def card(d, now, poss):
@@ -2494,6 +2550,24 @@ def accuracy_panel():
     note = meta_get("resolve_note")
     if note:
         st.caption(f"Last settlement check: {note}")
+
+    cs = call_stats()
+    if cs:
+        st.subheader("Would following the calls have made money?")
+        a1, a2, a3 = st.columns(3)
+        a1.metric("Calls right", f"{cs['wins']}/{cs['n']}", f"{cs['wins'] / cs['n'] * 100:.0f}% hit rate", delta_color="off")
+        a2.metric("Hit rate needed to break even", f"{cs['breakeven'] * 100:.0f}%",
+                  f"avg price paid {cs['avg_price'] * 100:.0f}%", delta_color="off")
+        a3.metric("If you bought 1 contract on every call", f"${cs['pnl']:+.2f}", "after fees",
+                  delta_color="normal" if cs["pnl"] >= 0 else "inverse")
+        if cs["kal_n"]:
+            st.write(f"On the same markets, simply copying Kalshi's favorite side was right "
+                     f"**{cs['kal_right']}/{cs['kal_n']}** ({cs['kal_right'] / cs['kal_n'] * 100:.0f}%). "
+                     + (f"When the bot disagreed with Kalshi it was right **{cs['dis_right']}/{cs['dis_n']}**."
+                        if cs["dis_n"] else "The bot never disagreed with Kalshi on these calls."))
+        if cs["buckets"]:
+            st.caption("Does higher confidence mean more wins? If not, the confidence number is not telling you anything.")
+            st.dataframe(cs["buckets"])
 
     rows = dbq("SELECT model_up, mid, side, cost, would_trade, result, b_math, b_chart, b_flow "
                "FROM signals WHERE result IS NOT NULL")
