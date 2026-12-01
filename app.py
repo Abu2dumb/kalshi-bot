@@ -67,7 +67,7 @@ DEFAULTS = {
     # data sources
     "src_kraken": True, "src_binance": True, "src_tv": True, "src_coinglass": True, "max_src_gap": 0.4,
     # exits
-    "take_profit": 20, "stop_loss": -20, "force_close": 40,
+    "take_profit": 20, "stop_loss": -10, "force_close": 40,
     "flip_exit": 31, "profit_lock": 45, "min_hold": 20,
     "trail_on": True, "trail_start": 10, "trail_back": 6,
     "manage_manual": False, "manual_alerts": True,
@@ -77,7 +77,7 @@ DEFAULTS = {
     "discord_on": True, "discord_webhook": "", "owner_webhook": "",
     # public "calls only" feed (independent of the automated trader's edge / stop-loss settings)
     "calls_on": True, "call_every": 15, "call_conf": 60, "call_brains": 2, "call_min_secs": 90,
-    "call_max_price": 85, "call_tp": 15, "call_sl": 20, "call_board": True,
+    "call_max_price": 85, "call_tp": 15, "call_sl": 10, "call_board": True,
     "call_msg_hold": False, "call_msg_wait": False, "call_details": False,
     "alert_buy": True, "alert_scalp": True, "alert_wait": True,
     "alert_hold": True, "alert_cash": True, "alert_cut": True, "hold_every": 180,
@@ -1347,6 +1347,35 @@ def call_record():
     return int(r[1]), int(r[0])
 
 
+def best_mix(min_rows=50):
+    """Search brain weights and how much to trust the model vs Kalshi, on settled markets.
+    Fitted to past data, so treat the result as a hint, not a promise."""
+    rows = dbq("SELECT b_math, b_chart, b_flow, mid, result FROM signals "
+               "WHERE result IS NOT NULL AND b_math IS NOT NULL AND mid IS NOT NULL")
+    if len(rows) < min_rows:
+        return None
+    ys = [1.0 if r[4] == "yes" else 0.0 for r in rows]
+    kal = sum((r[3] - y) ** 2 for r, y in zip(rows, ys)) / len(rows)
+    steps = [i / 4 for i in range(5)]
+    combos = [(a, b, round(1 - a - b, 2)) for a in steps for b in steps if a + b <= 1.0001]
+    best = None
+    for wm, wc, wf in combos:
+        mdl = []
+        for r in rows:
+            parts = [(wm, r[0]), (wc, r[1]), (wf, r[2])]
+            tot = sum(w for w, v in parts if v is not None and w > 0)
+            mdl.append(sum(w * v for w, v in parts if v is not None and w > 0) / tot if tot > 0 else r[0])
+        for ti in range(11):
+            t = ti / 10
+            err = sum((t * m + (1 - t) * r[3] - y) ** 2 for m, r, y in zip(mdl, rows, ys)) / len(rows)
+            if best is None or err < best["err"] - 1e-12:
+                best = {"w_math": round(wm * 100), "w_chart": round(wc * 100), "w_flow": round(wf * 100),
+                        "trust": round(t * 100), "err": err}
+    best["kalshi"] = kal
+    best["n"] = len(rows)
+    return best
+
+
 def call_stats():
     """Honest scorecard for the calls. Accuracy alone is not profit: what matters is the price paid."""
     rows = dbq("SELECT side, price, result, conf, kmid FROM calls WHERE result IS NOT NULL")
@@ -1706,7 +1735,7 @@ def caller_new(S, d):
     if cost is None:
         return None
     ds = 1 if side == "yes" else -1
-    avail = [k for k, v in d["brains"].items() if v is not None]
+    avail = [k for k, v in d["brains"].items() if v is not None and S.get("w_" + k, 0) > 0]
     need = min(int(S["call_brains"]), len(avail))
     agree = sum(1 for k in avail if d["bvotes"].get(k) == ds)
     kal = "yes" if d["mid"] >= 0.5 else "no"
@@ -2585,6 +2614,17 @@ def accuracy_panel():
         rr = [r for r in rows if r[idx] is not None]
         col.metric(label, f"{sum((r[idx] - y(r)) ** 2 for r in rr) / len(rr):.3f}" if rr else "n/a",
                    f"{len(rr)} markets" if rr else None, delta_color="off")
+    bmix = best_mix()
+    if bmix:
+        gain = bmix["kalshi"] - bmix["err"]
+        st.subheader("Best mix found in your own data")
+        st.write(f"Math {bmix['w_math']}% / Chart {bmix['w_chart']}% / Flow {bmix['w_flow']}% · "
+                 f"trust the model {bmix['trust']}% and Kalshi {100 - bmix['trust']}% → error **{bmix['err']:.3f}** "
+                 f"vs Kalshi alone **{bmix['kalshi']:.3f}** ({bmix['n']} markets).")
+        st.caption(("It beats Kalshi by a small margin, but this is fitted to past data, so expect less in real life. "
+                    if gain > 0.002 else
+                    "No mix of the three brains beats Kalshi's own price on these markets. ")
+                   + "Set the three brain-weight sliders to these numbers if you want to try it.")
     ok_, tot_ = call_record()
     st.write(f"The bot's BUY / SCALP calls: **{ok_}/{tot_}** correct")
     hyp = [r for r in rows if r[4]]
