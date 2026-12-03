@@ -2040,7 +2040,7 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 if not env("KALSHI_KEY_ID") or not env("KALSHI_PRIVATE_KEY_PEM"):
-    st.error("Missing secrets: add KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PEM under Environment Variables in Render.")
+    st.error("Missing secrets: set KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PEM with `fly secrets set`.")
     st.stop()
 try:
     _private_key()
