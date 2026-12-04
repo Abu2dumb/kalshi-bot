@@ -12,12 +12,12 @@ except Exception:
 # CONFIGURATION & AUTHENTICATION
 # ==========================================
 KALSHI_KEY_ID = os.environ.get("KALSHI_KEY_ID")
-PEM = os.environ.get("KALSHI_PEM")
+PEM = os.environ.get("KALSHI_PRIVATE_KEY_PEM")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 KALSHI = "https://api.elections.kalshi.com"
 
 if not KALSHI_KEY_ID or not PEM:
-    st.error("Missing KALSHI_KEY_ID or KALSHI_PEM environment variables in Fly.io Secrets.")
+    st.error("Missing KALSHI_KEY_ID or KALSHI_PRIVATE_KEY_PEM environment variables in Fly.io Secrets.")
     st.stop()
 
 key = serialization.load_pem_private_key(PEM.encode(), password=None)
