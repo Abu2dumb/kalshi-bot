@@ -48,7 +48,7 @@ TICK_SECONDS = 5          # engine cycle
 LOG_WINDOW = (60, 300)    # a market is logged when it has between these many seconds left
 
 DEFAULTS = {
-    "auto_trade": True, "auto_on_boot": True,
+    "auto_trade": False, "auto_on_boot": False,
     # entry
     "min_edge": 2, "min_secs_left": 91, "safe_max_price": 85,
     "scalp_on": False, "scalp_tp": 6, "scalp_sl": 6,
@@ -1261,15 +1261,13 @@ def size_for(S, d, bal):
 # Discord
 # ---------------------------------------------------------------------
 def webhook_url(S, channel="public"):
-    """public = the calls-only channel for your server, owner = your private channel with all the detail."""
-    if channel == "owner":
-        return env("DISCORD_OWNER_WEBHOOK_URL") or clean_val(S.get("owner_webhook") or "")
-    return env("DISCORD_WEBHOOK_URL") or clean_val(S.get("discord_webhook") or "")
+    """This bot uses one Discord channel; all alerts go to the configured calls webhook."""
+    return (env("DISCORD_WEBHOOK_URL") or clean_val(S.get("discord_webhook") or "")
+            or env("DISCORD_OWNER_WEBHOOK_URL") or clean_val(S.get("owner_webhook") or ""))
 
 
-def send_discord(S, text, important=False, channel="owner"):
-    """channel='public' is the calls feed (can @everyone and shows the record footer);
-    channel='owner' is your private channel (never pings). important=True for BUY / SCALP / CASH OUT / CUT LOSSES."""
+def send_discord(S, text, important=False, channel="public"):
+    """Send all bot messages to the one configured Discord channel."""
     url = webhook_url(S, channel)
     if not url or not S.get("discord_on", True):
         return False
@@ -1601,8 +1599,7 @@ def handle_positions(S, positions, A):
             except Exception as e:
                 elog(f"close {t}", e)
                 if should_alert(f"{t}|CLOSEFAIL", 120):
-                    send_discord(S, f"⚠️ Auto-sell FAILED on `{t}`: {str(e)[:150]}. "
-                                    "Sell it yourself on Kalshi.", important=True)
+                    send_discord(S, f"⚠️ AUTO-SELL FAILED on `{t}`: {str(e)[:150]}. Check the position on Kalshi.", important=True, channel="public")
 
         upsert_held({"ticker": t, "asset": asset, "side": side, "count": n, "entry": entry or 0.0,
                      "mode": mode, "last_pnl": pnl, "last_cur": current, "opened_at": opened,
@@ -1614,9 +1611,9 @@ def handle_positions(S, positions, A):
         elif status:
             kind = exit_kind(status, pnl)
             if S["alert_cash" if kind == "CASH" else "alert_cut"] and should_alert(f"{t}|{kind}", 90):
-                send_discord(S, msg_exit(S, kind, pos), important=True)
+                send_discord(S, msg_exit(S, kind, pos), important=True, channel="public")
         elif S["alert_hold"] and should_alert(f"{t}|HOLD", S["hold_every"]):
-            send_discord(S, msg_hold(S, pos))
+            send_discord(S, msg_hold(S, pos), channel="public")
         snap_positions.append(pos)
 
     # Positions that disappeared: closed by the bot, closed by you, or settled.
@@ -1626,10 +1623,13 @@ def handle_positions(S, positions, A):
         if not row["seen"]:
             if now - row["opened_at"] > 25:          # entry order never filled
                 dbq("DELETE FROM held WHERE ticker=?", (t,), commit=True)
-                elog("entry", f"{t}: order did not fill")
+                dbq("DELETE FROM blocked WHERE ticker=? AND reason='entered'", (t,), commit=True)
+                meta_set(f"ent|{t}", max(0, entries_made(t) - 1))
+                meta_set(f"entry_result|{t}", "not_filled")
+                elog("entry", f"{t}: order did not fill; entry slot released")
                 if S["alert_buy"]:
-                    send_discord(S, f"⚠️ The buy on `{t}` did not fill (price moved). No position was opened.",
-                                 important=True)
+                    send_discord(S, f"⚠️ BUY NOT FILLED on `{t}` (price moved). No position was opened; the bot released the entry slot.",
+                                 important=True, channel="public")
             continue
         if row.get("manual"):                        # your own trade: just stop tracking it, don't log it as the bot's
             dbq("DELETE FROM held WHERE ticker=?", (t,), commit=True)
@@ -1720,30 +1720,19 @@ def resolve_signals(S=None):
 # One engine cycle
 # ---------------------------------------------------------------------
 # ---------------------------------------------------------------------
-# The calls feed for your Discord server. It has its OWN settings (confidence, brains, time, price,
-# cash-out and cut-loss levels) and ignores the automated trader's edge / stop-loss / bet settings.
+# Public Discord UP/DOWN calls are generated from the same validated should_trade decision
+# used by the automated trader. There is one configured Discord channel for all alerts.
 # ---------------------------------------------------------------------
 _last_call_cycle = 0.0
 
 
 def caller_new(S, d):
-    """(side, cost) if the bot would call UP/DOWN on this market right now, else None."""
-    p = d["adj"]
-    side = "yes" if p >= 0.5 else "no"
-    ya, yb = d["yes_ask"], d["yes_bid"]
-    cost = ya if side == "yes" else ((1 - yb) if yb is not None else None)
-    if cost is None:
+    """Return the exact automated-trader entry side/cost; no separate weaker call rules."""
+    if not d or not d.get("should_trade"):
         return None
-    ds = 1 if side == "yes" else -1
-    avail = [k for k, v in d["brains"].items() if v is not None and S.get("w_" + k, 0) > 0]
-    need = min(int(S["call_brains"]), len(avail))
-    agree = sum(1 for k in avail if d["bvotes"].get(k) == ds)
-    kal = "yes" if d["mid"] >= 0.5 else "no"
-    against_kalshi = side != kal and max(d["mid"], 1 - d["mid"]) >= CALL_KALSHI_LOCK
-    if (max(p, 1 - p) >= S["call_conf"] / 100.0 and S["call_min_secs"] <= d["secs"] <= MAX_SECS
-            and MIN_PRICE <= cost <= S["call_max_price"] / 100.0 and agree >= need and not against_kalshi):
-        return side, cost
-    return None
+    if entry_block(d["ticker"], S):
+        return None
+    return d["side"], d["cost"]
 
 
 def caller_exit(S, side, entry, peak, d):
@@ -1827,15 +1816,17 @@ def try_enter(S, d, bal):
         return 0.0
     t = d["ticker"]
     n_prev = entries_made(t)
-    block_ticker(t, "entered")
-    meta_set(f"ent|{t}", n_prev + 1)                 # each slot is tried once, even if the order fails
     try:
-        enter_order(t, d["side"], n, d["yes_ask"], d["yes_bid"])
+        order_result = enter_order(t, d["side"], n, d["yes_ask"], d["yes_bid"])
+        meta_set(f"entry_result|{t}", "submitted")
     except Exception as e:
+        meta_set(f"entry_result|{t}", f"failed: {str(e)[:120]}")
         elog(f"entry {t}", e)
         if S["alert_buy"]:
-            send_discord(S, f"⚠️ Buy failed on `{t}`: {str(e)[:150]}", important=True)
+            send_discord(S, f"⚠️ BUY ORDER FAILED on `{t}`: {str(e)[:150]}", important=True, channel="public")
         return 0.0
+    block_ticker(t, "entered")
+    meta_set(f"ent|{t}", n_prev + 1)
     if n_prev == 0:                                  # brand-new position: start tracking it
         upsert_held({"ticker": t, "asset": d["asset"], "side": d["side"], "count": n, "entry": d["cost"],
                      "mode": d["mode"], "last_pnl": 0.0, "last_cur": d["cost"], "opened_at": time.time(),
@@ -1894,6 +1885,16 @@ def engine_tick():
         except Exception as e:
             elog("handle_positions", e)
 
+    # Publish the same eligible entry signal before the order attempt, so the public
+    # UP/DOWN call and automated trader evaluate the same market state in this cycle.
+    global _last_call_cycle
+    if time.time() - _last_call_cycle >= S["call_every"] - 0.5:
+        _last_call_cycle = time.time()
+        try:
+            caller_cycle(S, A)
+        except Exception as e:
+            elog("calls", e)
+
     for asset, d in A.items():
         if "err" in d:
             continue
@@ -1907,22 +1908,15 @@ def engine_tick():
                 kind = "SCALP" if d["mode"] == "SCALP" else "BUY"
                 if S["alert_scalp" if kind == "SCALP" else "alert_buy"] and should_alert(f"{t}|{kind}{n_prev}", 10 ** 9):
                     send_discord(S, msg_scalp(S, d, n) if kind == "SCALP" else msg_buy(S, d, n, add=n_prev > 0),
-                                 important=True)
+                                 important=True, channel="public")
                 if S["auto_trade"]:
                     bal -= try_enter(S, d, bal)
             elif LOG_WINDOW[0] < d["secs"] < LOG_WINDOW[1] and S["alert_wait"] and not is_blocked(t) \
                     and should_alert(f"{t}|WAIT", 10 ** 9):
-                send_discord(S, msg_wait(S, d))
+                send_discord(S, msg_wait(S, d), channel="public")
         except Exception as e:
             elog(f"entry/alerts {asset}", e)
 
-    global _last_call_cycle
-    if time.time() - _last_call_cycle >= S["call_every"] - 0.5:
-        _last_call_cycle = time.time()
-        try:
-            caller_cycle(S, A)
-        except Exception as e:
-            elog("calls", e)
     resolve_signals(S)
     put_snap("sources", source_summary(S))
     global _last_prune
@@ -1947,14 +1941,7 @@ def worker_loop():
     except Exception:
         boots = []
     meta_set("boots", json.dumps((boots + [time.time()])[-30:]))
-    try:
-        S0 = get_settings()
-        if S0.get("auto_on_boot", True) and not S0.get("auto_trade"):
-            S0["auto_trade"] = True
-            save_settings(S0)
-            send_discord(S0, "🔁 The bot restarted and switched Auto Trade back ON.", channel="owner")
-    except Exception as e:
-        elog("auto_on_boot", e)
+    # Auto Trade is never silently re-enabled on restart. The account owner must turn it on.
     while True:
         t0 = time.time()
         if not claim_engine():
@@ -2071,7 +2058,7 @@ sb = st.sidebar
 sb.title("Settings")
 S = {}
 S["auto_trade"] = sb.toggle("Auto Trade (OFF = alerts only)", value=bool(SV["auto_trade"]))
-S["auto_on_boot"] = sb.toggle("Switch Auto Trade back ON after every restart", value=bool(SV["auto_on_boot"]))
+S["auto_on_boot"] = False  # never auto-enable live orders after a restart
 
 sb.subheader("Entry rules")
 S["min_edge"] = sb.slider("Minimum edge after fees (%)", 1, 15, _i("min_edge"))
@@ -2141,10 +2128,7 @@ S["calls_on"] = sb.toggle("Post calls (⬆️ UP / ⬇️ DOWN / ✋ HOLD / ✋ 
                           value=bool(SV["calls_on"]))
 S["call_every"] = sb.slider("Update the calls every (sec)", 10, 60, _i("call_every"), step=5)
 S["call_board"] = sb.toggle("One live message that updates itself (no spam)", value=bool(SV["call_board"]))
-S["call_conf"] = sb.slider("Call UP / DOWN only when the bot is at least this sure (%)", 55, 90, _i("call_conf"))
-S["call_brains"] = sb.slider("Brains that must agree before a call", 1, 3, _i("call_brains"))
-S["call_min_secs"] = sb.slider("No new calls with less than (sec) left", 30, 300, _i("call_min_secs"))
-S["call_max_price"] = sb.slider("No call if the contract costs more than (%)", 55, 95, _i("call_max_price"))
+st.caption("UP/DOWN calls now use the same entry filters as the automated trader. They are not a separate signal system.")
 S["call_tp"] = sb.slider("Call CASH OUT when a call is up (%)", 5, 40, _i("call_tp"))
 S["call_sl"] = sb.slider("Call CUT LOSSES when a call is down (%)", 5, 40, _i("call_sl"))
 S["call_msg_hold"] = sb.toggle("Also post HOLD as its own message", value=bool(SV["call_msg_hold"]))
@@ -2161,10 +2145,8 @@ if sb.button("Send test to the calls channel"):
     else:
         sb.error("Could not send. Check the webhook URL and that messages are on.")
 
-sb.subheader("Private alerts (full detail, just for me)")
-S["owner_webhook"] = sb.text_input("Private channel webhook (or the DISCORD_OWNER_WEBHOOK_URL secret)",
-                                   value=SV["owner_webhook"], type="password")
-S["manual_alerts"] = sb.toggle("Private alerts for trades I place by hand", value=bool(SV["manual_alerts"]))
+sb.subheader("Discord alerts (all go to this same channel)")
+S["manual_alerts"] = sb.toggle("Alerts for trades placed by hand", value=bool(SV["manual_alerts"]))
 S["alert_buy"] = sb.toggle("BUY alerts (with edge, brains, plan)", value=bool(SV["alert_buy"]))
 S["alert_scalp"] = sb.toggle("SCALP alerts (buy at x%, sell at x%)", value=bool(SV["alert_scalp"]))
 S["alert_wait"] = sb.toggle("WAIT alerts (once per market)", value=bool(SV["alert_wait"]))
@@ -2172,11 +2154,6 @@ S["alert_hold"] = sb.toggle("HOLD updates", value=bool(SV["alert_hold"]))
 S["alert_cash"] = sb.toggle("CASH OUT alerts", value=bool(SV["alert_cash"]))
 S["alert_cut"] = sb.toggle("CUT LOSSES alerts", value=bool(SV["alert_cut"]))
 S["hold_every"] = sb.slider("HOLD update every (sec)", 60, 600, _i("hold_every"), step=30)
-if sb.button("Send test to my private channel"):
-    if send_discord(S, "✅ Test: your private channel is working.", channel="owner"):
-        sb.success("Sent. Check your private channel.")
-    else:
-        sb.error("Could not send. Check the private webhook URL and that messages are on.")
 
 sb.subheader("Assets")
 S["assets"] = sb.multiselect("Assets", list(ASSETS.keys()), default=[a for a in SV["assets"] if a in ASSETS])
