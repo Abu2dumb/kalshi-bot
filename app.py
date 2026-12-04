@@ -1818,7 +1818,15 @@ def try_enter(S, d, bal):
     n_prev = entries_made(t)
     try:
         order_result = enter_order(t, d["side"], n, d["yes_ask"], d["yes_bid"])
-        meta_set(f"entry_result|{t}", "submitted")
+        # Record the exchange response for diagnostics; submission is not proof of a fill.
+        order_info = order_result.get("order", order_result) if isinstance(order_result, dict) else {}
+        order_id = order_info.get("order_id") or order_info.get("id") or "unknown"
+        order_status = order_info.get("status", "not returned")
+        filled = order_info.get("fill_count", order_info.get("filled_count", "not returned"))
+        msg = f"ticker={t} order_id={order_id} status={order_status} filled={filled} response={str(order_result)[:350]}"
+        print(f"[ORDER] submitted: {msg}", flush=True)
+        elog("order submitted", msg)
+        meta_set(f"entry_result|{t}", f"submitted; order_id={order_id}; status={order_status}; filled={filled}")
     except Exception as e:
         meta_set(f"entry_result|{t}", f"failed: {str(e)[:120]}")
         elog(f"entry {t}", e)
@@ -1937,10 +1945,13 @@ def engine_tick():
 
 def worker_loop():
     if not claim_engine():
+        print(f"[ENGINE] standby: another engine owns the lock (machine={MACHINE_ID})", flush=True)
         return                                      # another engine owns it: stay on standby
     time.sleep(2)
     if not claim_engine():
+        print(f"[ENGINE] startup lock was lost (machine={MACHINE_ID})", flush=True)
         return                                      # lost a start-up race
+    print(f"[ENGINE] started successfully (machine={MACHINE_ID}, pid={os.getpid()})", flush=True)
     meta_set("engine_started", time.time())
     try:
         boots = json.loads(meta_get("boots", "[]") or "[]")
@@ -1955,6 +1966,7 @@ def worker_loop():
         try:
             engine_tick()
         except Exception as e:
+            print(f"[ENGINE] tick failed: {type(e).__name__}: {e}", flush=True)
             elog("tick", e)
         meta_set("last_tick", time.time())
         try:
@@ -1966,10 +1978,12 @@ def worker_loop():
 
 def engine_forever():
     """Run the engine; if another copy owns it, wait and take over if that one dies."""
+    print(f"[ENGINE] process booting (machine={MACHINE_ID}, pid={os.getpid()}, db={DB_PATH})", flush=True)
     while True:
         try:
             worker_loop()
         except Exception as e:
+            print(f"[ENGINE] crashed/restarting loop: {type(e).__name__}: {e}", flush=True)
             elog("engine", e)
         time.sleep(15)
 
