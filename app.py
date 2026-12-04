@@ -1906,7 +1906,13 @@ def engine_tick():
                 n, _ = size_for(S, d, bal)
                 n_prev = entries_made(t)
                 kind = "SCALP" if d["mode"] == "SCALP" else "BUY"
-                if S["alert_scalp" if kind == "SCALP" else "alert_buy"] and should_alert(f"{t}|{kind}{n_prev}", 10 ** 9):
+                # In auto-trade mode, do not post a separate BUY/SCALP notification
+                # to Discord. The UP/DOWN calls feed remains separate and is unchanged.
+                entry_alert_enabled = (
+                    not S["auto_trade"]
+                    and S["alert_scalp" if kind == "SCALP" else "alert_buy"]
+                )
+                if entry_alert_enabled and should_alert(f"{t}|{kind}{n_prev}", 10 ** 9):
                     send_discord(S, msg_scalp(S, d, n) if kind == "SCALP" else msg_buy(S, d, n, add=n_prev > 0),
                                  important=True, channel="public")
                 if S["auto_trade"]:
@@ -2147,8 +2153,8 @@ if sb.button("Send test to the calls channel"):
 
 sb.subheader("Discord alerts (all go to this same channel)")
 S["manual_alerts"] = sb.toggle("Alerts for trades placed by hand", value=bool(SV["manual_alerts"]))
-S["alert_buy"] = sb.toggle("BUY alerts (with edge, brains, plan)", value=bool(SV["alert_buy"]))
-S["alert_scalp"] = sb.toggle("SCALP alerts (buy at x%, sell at x%)", value=bool(SV["alert_scalp"]))
+S["alert_buy"] = sb.toggle("BUY alerts (only when Auto Trade is OFF)", value=bool(SV["alert_buy"]))
+S["alert_scalp"] = sb.toggle("SCALP alerts (only when Auto Trade is OFF)", value=bool(SV["alert_scalp"]))
 S["alert_wait"] = sb.toggle("WAIT alerts (once per market)", value=bool(SV["alert_wait"]))
 S["alert_hold"] = sb.toggle("HOLD updates", value=bool(SV["alert_hold"]))
 S["alert_cash"] = sb.toggle("CASH OUT alerts", value=bool(SV["alert_cash"]))
