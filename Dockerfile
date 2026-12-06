@@ -6,6 +6,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# ca-certificates is required for outbound HTTPS calls (Kalshi, Coinbase, Kraken, Binance, Discord, Upstash)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -15,7 +16,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
 COPY start.sh .
+# strip Windows line endings, then make the start script executable
 RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
 
 EXPOSE 8501
+
 CMD ["./start.sh"]
