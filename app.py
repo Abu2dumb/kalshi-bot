@@ -48,7 +48,7 @@ TICK_SECONDS = 5          # engine cycle
 LOG_WINDOW = (60, 300)    # a market is logged when it has between these many seconds left
 
 DEFAULTS = {
-    "auto_trade": False, "auto_on_boot": False, # <--- AUTO TRADE IS OFF BY DEFAULT
+    "auto_trade": True, "auto_on_boot": True,
     # entry
     "min_edge": 2, "min_secs_left": 91, "safe_max_price": 85,
     "scalp_on": False, "scalp_tp": 6, "scalp_sl": 6,
@@ -78,6 +78,7 @@ DEFAULTS = {
     # public "calls only" feed (independent of the automated trader's edge / stop-loss settings)
     "calls_on": True, "call_every": 15, "call_conf": 60, "call_brains": 2, "call_min_secs": 90,
     "call_max_price": 85, "call_tp": 15, "call_sl": 10, "call_board": True,
+    "call_grace": 60, "tz_hours": -5, "call_show_close": True,
     "call_msg_hold": False, "call_msg_wait": False, "call_details": False,
     "alert_buy": True, "alert_scalp": True, "alert_wait": True,
     "alert_hold": True, "alert_cash": True, "alert_cut": True, "hold_every": 180,
@@ -211,7 +212,7 @@ STATE_KEY = os.environ.get("STATE_KEY", "kalshi_bot_state_v1")
 LOCK_KEY = STATE_KEY + ":engine_lock"
 STATE_TABLES = ["trades", "signals", "blocked", "meta", "alerts", "held", "calls"]
 VOLATILE_META = {"last_tick", "engine_started", "balance", "resolve_note", "last_backup",
-                 "engine_owner", "engine_hb", "remote_error"}
+                 "engine_owner", "engine_hb", "remote_error", "last_order"}
 _remote_ready = False
 _last_push_hash, _last_push_at = None, 0.0
 
@@ -553,6 +554,13 @@ def fetch_balance():
     return float(raw.get("balance_dollars", 0) or 0)
 
 
+def fetch_balance_fresh():
+    raw = kget("/portfolio/balance")
+    if raw.get("balance") is not None:
+        return float(raw["balance"]) / 100.0
+    return float(raw.get("balance_dollars", 0) or 0)
+
+
 def fetch_positions():
     """Open positions. Kalshi returns position_fp: positive = YES contracts, negative = NO."""
     data = cached("pos", 4, lambda: kget("/portfolio/positions",
@@ -588,8 +596,14 @@ def place_order(ticker, side, count, price, tif, reduce_only=False):
         body["reduce_only"] = True
     r = requests.post(BASE + path, json=body,
                       headers=kalshi_headers("POST", API_PREFIX + path), timeout=12)
+    try:                                              # keep the last order + Kalshi's exact answer so it is visible on the page
+        meta_set("last_order", json.dumps({"at": time.time(), "ticker": ticker, "side": side, "count": body["count"],
+                                           "price": body["price"], "tif": tif, "reduce_only": bool(reduce_only),
+                                           "status": r.status_code, "body": r.text[:600]}))
+    except Exception:
+        pass
     if r.status_code not in (200, 201):
-        raise RuntimeError(f"{r.status_code}: {r.text[:200]}")
+        raise RuntimeError(f"{r.status_code}: {r.text[:300]}")
     return r.json()
 
 
@@ -1261,13 +1275,15 @@ def size_for(S, d, bal):
 # Discord
 # ---------------------------------------------------------------------
 def webhook_url(S, channel="public"):
-    """This bot uses one Discord channel; all alerts go to the configured calls webhook."""
-    return (env("DISCORD_WEBHOOK_URL") or clean_val(S.get("discord_webhook") or "")
-            or env("DISCORD_OWNER_WEBHOOK_URL") or clean_val(S.get("owner_webhook") or ""))
+    """public = the calls-only channel for your server, owner = your private channel with all the detail."""
+    if channel == "owner":
+        return env("DISCORD_OWNER_WEBHOOK_URL") or clean_val(S.get("owner_webhook") or "")
+    return env("DISCORD_WEBHOOK_URL") or clean_val(S.get("discord_webhook") or "")
 
 
-def send_discord(S, text, important=False, channel="public"):
-    """Send all bot messages to the one configured Discord channel."""
+def send_discord(S, text, important=False, channel="owner"):
+    """channel='public' is the calls feed (can @everyone and shows the record footer);
+    channel='owner' is your private channel (never pings). important=True for BUY / SCALP / CASH OUT / CUT LOSSES."""
     url = webhook_url(S, channel)
     if not url or not S.get("discord_on", True):
         return False
@@ -1472,16 +1488,25 @@ def msg_result(call, result, details=False):
 CALL_LABEL = {"UP": ("⬆️", "UP"), "DOWN": ("⬇️", "DOWN"), "WAIT": ("✋", "WAIT"), "HOLD": ("✋", "HOLD"),
               "CASH": ("💲", "CASH OUT"), "CUT": ("⚠️", "CUT LOSSES")}
 CALL_KALSHI_LOCK = 0.75          # never call against Kalshi when it is at least this sure
+CLOSED_NOTE = " (call closed: no new call this market)"
 
 
-def call_line(asset, state, extra="", p=None):
-    """p = the bot's chance (0-1) that the market ends UP; shown as ▲72% ▼28%."""
+def fmt_close(S, close_ts):
+    """Closing time of the 15-minute market in the server's time zone (tz_hours from UTC)."""
+    dt = datetime.fromtimestamp(close_ts, timezone.utc) + timedelta(hours=float(S.get("tz_hours", -5)))
+    return dt.strftime("%I:%M %p").lstrip("0")
+
+
+def call_line(asset, state, extra="", p=None, close=None):
+    """p = the bot's chance (0-1) that the market ends UP, shown as ▲72% ▼28%.
+    close = when this 15-minute market ends, so nobody mixes up two different markets."""
     e, w = CALL_LABEL[state]
     pct = ""
     if p is not None:
         up = int(round(p * 100))
         pct = f" · ▲{up}% ▼{100 - up}%"
-    return f"{e} **{asset} · {w}**{extra}{pct}"
+    tag = f" · ⏱ ends {close}" if close else ""
+    return f"{e} **{asset} · {w}**{extra}{pct}{tag}"
 
 
 def msg_hold(S, pos):
@@ -1599,7 +1624,8 @@ def handle_positions(S, positions, A):
             except Exception as e:
                 elog(f"close {t}", e)
                 if should_alert(f"{t}|CLOSEFAIL", 120):
-                    send_discord(S, f"⚠️ AUTO-SELL FAILED on `{t}`: {str(e)[:150]}. Check the position on Kalshi.", important=True, channel="public")
+                    send_discord(S, f"⚠️ Auto-sell FAILED on `{t}`: {str(e)[:150]}. "
+                                    "Sell it yourself on Kalshi.", important=True)
 
         upsert_held({"ticker": t, "asset": asset, "side": side, "count": n, "entry": entry or 0.0,
                      "mode": mode, "last_pnl": pnl, "last_cur": current, "opened_at": opened,
@@ -1611,9 +1637,9 @@ def handle_positions(S, positions, A):
         elif status:
             kind = exit_kind(status, pnl)
             if S["alert_cash" if kind == "CASH" else "alert_cut"] and should_alert(f"{t}|{kind}", 90):
-                send_discord(S, msg_exit(S, kind, pos), important=True, channel="public")
+                send_discord(S, msg_exit(S, kind, pos), important=True)
         elif S["alert_hold"] and should_alert(f"{t}|HOLD", S["hold_every"]):
-            send_discord(S, msg_hold(S, pos), channel="public")
+            send_discord(S, msg_hold(S, pos))
         snap_positions.append(pos)
 
     # Positions that disappeared: closed by the bot, closed by you, or settled.
@@ -1623,13 +1649,10 @@ def handle_positions(S, positions, A):
         if not row["seen"]:
             if now - row["opened_at"] > 25:          # entry order never filled
                 dbq("DELETE FROM held WHERE ticker=?", (t,), commit=True)
-                dbq("DELETE FROM blocked WHERE ticker=? AND reason='entered'", (t,), commit=True)
-                meta_set(f"ent|{t}", max(0, entries_made(t) - 1))
-                meta_set(f"entry_result|{t}", "not_filled")
-                elog("entry", f"{t}: order did not fill; entry slot released")
+                elog("entry", f"{t}: order did not fill")
                 if S["alert_buy"]:
-                    send_discord(S, f"⚠️ BUY NOT FILLED on `{t}` (price moved). No position was opened; the bot released the entry slot.",
-                                 important=True, channel="public")
+                    send_discord(S, f"⚠️ The buy on `{t}` did not fill (price moved). No position was opened.",
+                                 important=True)
             continue
         if row.get("manual"):                        # your own trade: just stop tracking it, don't log it as the bot's
             dbq("DELETE FROM held WHERE ticker=?", (t,), commit=True)
@@ -1720,43 +1743,67 @@ def resolve_signals(S=None):
 # One engine cycle
 # ---------------------------------------------------------------------
 # ---------------------------------------------------------------------
-# Public Discord UP/DOWN calls are generated from the same validated should_trade decision
-# used by the automated trader. There is one configured Discord channel for all alerts.
+# The calls feed for your Discord server. It has its OWN settings (confidence, brains, time, price,
+# cash-out and cut-loss levels) and ignores the automated trader's edge / stop-loss / bet settings.
 # ---------------------------------------------------------------------
 _last_call_cycle = 0.0
 
 
 def caller_new(S, d):
-    """Return the exact automated-trader entry side/cost; no separate weaker call rules."""
-    if not d or not d.get("should_trade"):
+    """(side, cost) if the bot would call UP/DOWN on this market right now, else None."""
+    p = d["adj"]
+    side = "yes" if p >= 0.5 else "no"
+    ya, yb = d["yes_ask"], d["yes_bid"]
+    cost = ya if side == "yes" else ((1 - yb) if yb is not None else None)
+    if cost is None:
         return None
-    if entry_block(d["ticker"], S):
-        return None
-    return d["side"], d["cost"]
+    ds = 1 if side == "yes" else -1
+    avail = [k for k, v in d["brains"].items() if v is not None and S.get("w_" + k, 0) > 0]
+    need = min(int(S["call_brains"]), len(avail))
+    agree = sum(1 for k in avail if d["bvotes"].get(k) == ds)
+    kal = "yes" if d["mid"] >= 0.5 else "no"
+    against_kalshi = side != kal and max(d["mid"], 1 - d["mid"]) >= CALL_KALSHI_LOCK
+    if (max(p, 1 - p) >= S["call_conf"] / 100.0 and S["call_min_secs"] <= d["secs"] <= MAX_SECS
+            and MIN_PRICE <= cost <= S["call_max_price"] / 100.0 and agree >= need and not against_kalshi):
+        return side, cost
+    return None
 
 
-def caller_exit(S, side, entry, peak, d):
-    """HOLD / CASH / CUT for a call we gave out. Returns (action, pnl, new_peak)."""
-    bid = d["yes_bid"] if side == "yes" else ((1 - d["yes_ask"]) if d["yes_ask"] is not None else None)
+def caller_exit(S, side, entry, peak, d, age=10 ** 6):
+    """HOLD / CASH / CUT for a call we gave out. Returns (action, pnl, new_peak).
+    CASH uses the price you could really sell at (bid). CUT LOSSES uses the middle price, so the normal gap
+    between buy and sell price does not look like a loss, and never fires in the first `call_grace` seconds."""
+    ya, yb = d["yes_ask"], d["yes_bid"]
+    if side == "yes":
+        bid, ask = yb, ya
+    else:
+        bid = (1 - ya) if ya is not None else None
+        ask = (1 - yb) if yb is not None else None
     if bid is None or not entry:
         return "HOLD", 0.0, peak
+    mid_side = (bid + ask) / 2 if ask is not None else bid
     peak = max(peak or bid, bid)
     pnl = (bid - entry) / entry
+    pnl_mid = (mid_side - entry) / entry
     p_side = d["adj"] if side == "yes" else 1 - d["adj"]
     flip, secs = 1 - p_side, d["secs"]
+    settled_in = age >= S.get("call_grace", 60)
     if bid >= 0.95 or pnl >= S["call_tp"] / 100.0:
         return "CASH", pnl, peak
     if peak >= entry + 0.10 and peak - bid >= 0.06:          # price fell back from its high
         return "CASH", pnl, peak
-    if pnl <= -S["call_sl"] / 100.0:
+    if settled_in and pnl_mid <= -S["call_sl"] / 100.0:
         return "CUT", pnl, peak
     if flip >= 0.60:
-        return ("CASH" if pnl > 0 else "CUT"), pnl, peak
+        if pnl > 0:
+            return "CASH", pnl, peak
+        if settled_in:
+            return "CUT", pnl, peak
     if flip >= 0.50 and pnl > 0:
         return "CASH", pnl, peak
     if secs < 60 and pnl > 0 and p_side < 0.85:
         return "CASH", pnl, peak
-    if secs < 45 and pnl <= 0 and p_side < 0.5 and bid > 0.05:
+    if secs < 45 and pnl_mid <= 0 and p_side < 0.5 and bid > 0.05:
         return "CUT", pnl, peak
     return "HOLD", pnl, peak
 
@@ -1771,9 +1818,10 @@ def caller_cycle(S, A):
             continue
         state, extra = "WAIT", ""
         pp = None if "err" in d else d["adj"]
+        cl = fmt_close(S, d["close_ts"]) if ("err" not in d and S.get("call_show_close", True)) else None
         if "err" not in d:
             t = d["ticker"]
-            row = dbq("SELECT side, price, peak, state FROM calls WHERE ticker=?", (t,))
+            row = dbq("SELECT side, price, peak, state, made_at FROM calls WHERE ticker=?", (t,))
             if not row:
                 pick = caller_new(S, d)
                 if pick:
@@ -1785,27 +1833,34 @@ def caller_cycle(S, A):
                          max(d["adj"], 1 - d["adj"]), d["mid"]), commit=True)
                     state = "UP" if side == "yes" else "DOWN"
                     send_discord(S, call_line(asset, state, f" · {cost * 100:.0f}% · {fmt_secs(d['secs'])} left"
-                                              if det else "", pp), important=True, channel="public")
+                                              if det else "", pp, cl), important=True, channel="public")
                 elif S.get("call_msg_wait") and LOG_WINDOW[0] < d["secs"] < LOG_WINDOW[1] \
                         and should_alert(f"{t}|CALLWAIT", 10 ** 9):
-                    send_discord(S, call_line(asset, "WAIT", "", pp), channel="public")
+                    send_discord(S, call_line(asset, "WAIT", "", pp, cl), channel="public")
             else:
-                side, entry, peak, cstate = row[0]
+                side, entry, peak, cstate, made_at = row[0]
                 if cstate == "open":
-                    act, pnl, new_peak = caller_exit(S, side, entry, peak, d)
+                    try:
+                        age = time.time() - datetime.fromisoformat(made_at).timestamp()
+                    except Exception:
+                        age = 10 ** 6
+                    act, pnl, new_peak = caller_exit(S, side, entry, peak, d, age)
                     if act in ("CASH", "CUT"):
                         bid = d["yes_bid"] if side == "yes" else (1 - d["yes_ask"] if d["yes_ask"] is not None else None)
                         dbq("UPDATE calls SET state='closed', exit_price=?, exit_kind=?, peak=? WHERE ticker=?",
                             (bid, act, new_peak, t), commit=True)
-                        send_discord(S, call_line(asset, act, f" · {pnl * 100:+.0f}%" if det else "", pp),
+                        send_discord(S, call_line(asset, act, f" · {pnl * 100:+.0f}%" if det else "", pp, cl),
                                      important=True, channel="public")
+                        extra = CLOSED_NOTE
                     else:
                         dbq("UPDATE calls SET peak=? WHERE ticker=?", (new_peak, t), commit=True)
                         state, extra = "HOLD", f" ({arrow(side)} {dir_word(side)})"
                         if S.get("call_msg_hold") and should_alert(f"{t}|CALLHOLD", S["hold_every"]):
-                            send_discord(S, call_line(asset, "HOLD", extra, pp), channel="public")
+                            send_discord(S, call_line(asset, "HOLD", extra, pp, cl), channel="public")
+                else:
+                    extra = CLOSED_NOTE                      # already cashed out / cut: no new call this market
         put_snap(f"call:{asset}", {"state": state, "at": time.time()})
-        lines.append(call_line(asset, state, extra, pp))
+        lines.append(call_line(asset, state, extra, pp, cl))
     if S.get("call_board", True) and lines:
         board_update(S, lines)
 
@@ -1816,25 +1871,29 @@ def try_enter(S, d, bal):
         return 0.0
     t = d["ticker"]
     n_prev = entries_made(t)
+    need = n * min(0.99, d["cost"] + 0.01) + 0.05
     try:
-        order_result = enter_order(t, d["side"], n, d["yes_ask"], d["yes_bid"])
-        # Record the exchange response for diagnostics; submission is not proof of a fill.
-        order_info = order_result.get("order", order_result) if isinstance(order_result, dict) else {}
-        order_id = order_info.get("order_id") or order_info.get("id") or "unknown"
-        order_status = order_info.get("status", "not returned")
-        filled = order_info.get("fill_count", order_info.get("filled_count", "not returned"))
-        msg = f"ticker={t} order_id={order_id} status={order_status} filled={filled} response={str(order_result)[:350]}"
-        print(f"[ORDER] submitted: {msg}", flush=True)
-        elog("order submitted", msg)
-        meta_set(f"entry_result|{t}", f"submitted; order_id={order_id}; status={order_status}; filled={filled}")
+        real_bal = fetch_balance_fresh()             # what Kalshi says right now, not the 15-second cache
     except Exception as e:
-        meta_set(f"entry_result|{t}", f"failed: {str(e)[:120]}")
-        elog(f"entry {t}", e)
-        if S["alert_buy"]:
-            send_discord(S, f"⚠️ BUY ORDER FAILED on `{t}`: {str(e)[:150]}", important=True, channel="public")
+        real_bal = None
+        elog(f"balance check {t}", e)
+    if real_bal is not None and real_bal < need:
+        msg = f"{t}: skipped. Kalshi shows ${real_bal:.2f} available, this order needs about ${need:.2f}"
+        elog("entry", msg)
+        if S["alert_buy"] and should_alert(f"{t}|LOWBAL", 600):
+            send_discord(S, f"⚠️ Buy skipped: Kalshi shows ${real_bal:.2f} available, the order needs about ${need:.2f}.")
         return 0.0
     block_ticker(t, "entered")
-    meta_set(f"ent|{t}", n_prev + 1)
+    meta_set(f"ent|{t}", n_prev + 1)                 # each slot is tried once, even if the order fails
+    try:
+        enter_order(t, d["side"], n, d["yes_ask"], d["yes_bid"])
+    except Exception as e:
+        elog(f"entry {t}", f"{e} | bot saw balance ${real_bal if real_bal is not None else float('nan'):.2f}, order ~${need:.2f}")
+        if S["alert_buy"]:
+            hint = (" Kalshi says the balance is too low for this order. Check which account the API key belongs to "
+                    "and that the money is in the main (not demo) account.") if "insufficient" in str(e).lower() else ""
+            send_discord(S, f"⚠️ Buy failed on `{t}`: {str(e)[:220]}{hint}", important=True)
+        return 0.0
     if n_prev == 0:                                  # brand-new position: start tracking it
         upsert_held({"ticker": t, "asset": d["asset"], "side": d["side"], "count": n, "entry": d["cost"],
                      "mode": d["mode"], "last_pnl": 0.0, "last_cur": d["cost"], "opened_at": time.time(),
@@ -1893,14 +1952,6 @@ def engine_tick():
         except Exception as e:
             elog("handle_positions", e)
 
-    global _last_call_cycle
-    if time.time() - _last_call_cycle >= S["call_every"] - 0.5:
-        _last_call_cycle = time.time()
-        try:
-            caller_cycle(S, A)
-        except Exception as e:
-            elog("calls", e)
-
     for asset, d in A.items():
         if "err" in d:
             continue
@@ -1912,23 +1963,24 @@ def engine_tick():
                 n, _ = size_for(S, d, bal)
                 n_prev = entries_made(t)
                 kind = "SCALP" if d["mode"] == "SCALP" else "BUY"
-                # Only post BUY/SCALP notifications if Auto Trade is OFF
-                entry_alert_enabled = (
-                    not S["auto_trade"]
-                    and S["alert_scalp" if kind == "SCALP" else "alert_buy"]
-                )
-                if entry_alert_enabled and should_alert(f"{t}|{kind}{n_prev}", 10 ** 9):
+                if S["alert_scalp" if kind == "SCALP" else "alert_buy"] and should_alert(f"{t}|{kind}{n_prev}", 10 ** 9):
                     send_discord(S, msg_scalp(S, d, n) if kind == "SCALP" else msg_buy(S, d, n, add=n_prev > 0),
-                                 important=True, channel="public")
-                # If Auto Trade is ON, it will attempt to place the order
+                                 important=True)
                 if S["auto_trade"]:
                     bal -= try_enter(S, d, bal)
             elif LOG_WINDOW[0] < d["secs"] < LOG_WINDOW[1] and S["alert_wait"] and not is_blocked(t) \
                     and should_alert(f"{t}|WAIT", 10 ** 9):
-                send_discord(S, msg_wait(S, d), channel="public")
+                send_discord(S, msg_wait(S, d))
         except Exception as e:
             elog(f"entry/alerts {asset}", e)
 
+    global _last_call_cycle
+    if time.time() - _last_call_cycle >= S["call_every"] - 0.5:
+        _last_call_cycle = time.time()
+        try:
+            caller_cycle(S, A)
+        except Exception as e:
+            elog("calls", e)
     resolve_signals(S)
     put_snap("sources", source_summary(S))
     global _last_prune
@@ -1943,20 +1995,24 @@ def engine_tick():
 
 def worker_loop():
     if not claim_engine():
-        print(f"[ENGINE] standby: another engine owns the lock (machine={MACHINE_ID})", flush=True)
         return                                      # another engine owns it: stay on standby
     time.sleep(2)
     if not claim_engine():
-        print(f"[ENGINE] startup lock was lost (machine={MACHINE_ID})", flush=True)
         return                                      # lost a start-up race
-    print(f"[ENGINE] started successfully (machine={MACHINE_ID}, pid={os.getpid()})", flush=True)
     meta_set("engine_started", time.time())
     try:
         boots = json.loads(meta_get("boots", "[]") or "[]")
     except Exception:
         boots = []
     meta_set("boots", json.dumps((boots + [time.time()])[-30:]))
-    # Auto Trade is never silently re-enabled on restart. The account owner must turn it on.
+    try:
+        S0 = get_settings()
+        if S0.get("auto_on_boot", True) and not S0.get("auto_trade"):
+            S0["auto_trade"] = True
+            save_settings(S0)
+            send_discord(S0, "🔁 The bot restarted and switched Auto Trade back ON.", channel="owner")
+    except Exception as e:
+        elog("auto_on_boot", e)
     while True:
         t0 = time.time()
         if not claim_engine():
@@ -1964,7 +2020,6 @@ def worker_loop():
         try:
             engine_tick()
         except Exception as e:
-            print(f"[ENGINE] tick failed: {type(e).__name__}: {e}", flush=True)
             elog("tick", e)
         meta_set("last_tick", time.time())
         try:
@@ -1976,12 +2031,10 @@ def worker_loop():
 
 def engine_forever():
     """Run the engine; if another copy owns it, wait and take over if that one dies."""
-    print(f"[ENGINE] process booting (machine={MACHINE_ID}, pid={os.getpid()}, db={DB_PATH})", flush=True)
     while True:
         try:
             worker_loop()
         except Exception as e:
-            print(f"[ENGINE] crashed/restarting loop: {type(e).__name__}: {e}", flush=True)
             elog("engine", e)
         time.sleep(15)
 
@@ -2076,7 +2129,7 @@ sb = st.sidebar
 sb.title("Settings")
 S = {}
 S["auto_trade"] = sb.toggle("Auto Trade (OFF = alerts only)", value=bool(SV["auto_trade"]))
-S["auto_on_boot"] = False  # never auto-enable live orders after a restart
+S["auto_on_boot"] = sb.toggle("Switch Auto Trade back ON after every restart", value=bool(SV["auto_on_boot"]))
 
 sb.subheader("Entry rules")
 S["min_edge"] = sb.slider("Minimum edge after fees (%)", 1, 15, _i("min_edge"))
@@ -2146,9 +2199,17 @@ S["calls_on"] = sb.toggle("Post calls (⬆️ UP / ⬇️ DOWN / ✋ HOLD / ✋ 
                           value=bool(SV["calls_on"]))
 S["call_every"] = sb.slider("Update the calls every (sec)", 10, 60, _i("call_every"), step=5)
 S["call_board"] = sb.toggle("One live message that updates itself (no spam)", value=bool(SV["call_board"]))
-st.caption("UP/DOWN calls now use the same entry filters as the automated trader. They are not a separate signal system.")
+S["call_conf"] = sb.slider("Call UP / DOWN only when the bot is at least this sure (%)", 55, 90, _i("call_conf"))
+S["call_brains"] = sb.slider("Brains that must agree before a call", 1, 3, _i("call_brains"))
+S["call_min_secs"] = sb.slider("No new calls with less than (sec) left", 30, 300, _i("call_min_secs"))
+S["call_max_price"] = sb.slider("No call if the contract costs more than (%)", 55, 95, _i("call_max_price"))
 S["call_tp"] = sb.slider("Call CASH OUT when a call is up (%)", 5, 40, _i("call_tp"))
 S["call_sl"] = sb.slider("Call CUT LOSSES when a call is down (%)", 5, 40, _i("call_sl"))
+S["call_grace"] = sb.slider("Never call CUT LOSSES in the first (sec) after a call", 0, 180, _i("call_grace"), step=15)
+S["call_show_close"] = sb.toggle("Show when each 15-minute market ends (so nobody mixes up two markets)",
+                                 value=bool(SV["call_show_close"]))
+S["tz_hours"] = sb.slider("Your members' time zone (hours from UTC; Eastern = -5, or -4 in summer)", -12, 12,
+                          _i("tz_hours"))
 S["call_msg_hold"] = sb.toggle("Also post HOLD as its own message", value=bool(SV["call_msg_hold"]))
 S["call_msg_wait"] = sb.toggle("Also post WAIT as its own message (once per market)", value=bool(SV["call_msg_wait"]))
 S["call_details"] = sb.toggle("Add price / time left / result % to the calls", value=bool(SV["call_details"]))
@@ -2163,15 +2224,22 @@ if sb.button("Send test to the calls channel"):
     else:
         sb.error("Could not send. Check the webhook URL and that messages are on.")
 
-sb.subheader("Discord alerts (all go to this same channel)")
-S["manual_alerts"] = sb.toggle("Alerts for trades placed by hand", value=bool(SV["manual_alerts"]))
-S["alert_buy"] = sb.toggle("BUY alerts (only when Auto Trade is OFF)", value=bool(SV["alert_buy"]))
-S["alert_scalp"] = sb.toggle("SCALP alerts (only when Auto Trade is OFF)", value=bool(SV["alert_scalp"]))
+sb.subheader("Private alerts (full detail, just for me)")
+S["owner_webhook"] = sb.text_input("Private channel webhook (or the DISCORD_OWNER_WEBHOOK_URL secret)",
+                                   value=SV["owner_webhook"], type="password")
+S["manual_alerts"] = sb.toggle("Private alerts for trades I place by hand", value=bool(SV["manual_alerts"]))
+S["alert_buy"] = sb.toggle("BUY alerts (with edge, brains, plan)", value=bool(SV["alert_buy"]))
+S["alert_scalp"] = sb.toggle("SCALP alerts (buy at x%, sell at x%)", value=bool(SV["alert_scalp"]))
 S["alert_wait"] = sb.toggle("WAIT alerts (once per market)", value=bool(SV["alert_wait"]))
 S["alert_hold"] = sb.toggle("HOLD updates", value=bool(SV["alert_hold"]))
 S["alert_cash"] = sb.toggle("CASH OUT alerts", value=bool(SV["alert_cash"]))
 S["alert_cut"] = sb.toggle("CUT LOSSES alerts", value=bool(SV["alert_cut"]))
 S["hold_every"] = sb.slider("HOLD update every (sec)", 60, 600, _i("hold_every"), step=30)
+if sb.button("Send test to my private channel"):
+    if send_discord(S, "✅ Test: your private channel is working.", channel="owner"):
+        sb.success("Sent. Check your private channel.")
+    else:
+        sb.error("Could not send. Check the private webhook URL and that messages are on.")
 
 sb.subheader("Assets")
 S["assets"] = sb.multiselect("Assets", list(ASSETS.keys()), default=[a for a in SV["assets"] if a in ASSETS])
@@ -2179,6 +2247,30 @@ S["show_tv"] = sb.toggle("TradingView charts", value=bool(SV["show_tv"]))
 sb.markdown("---")
 sb.caption("Settings are saved automatically. The engine runs on the server, so alerts, exits and logging "
            "keep going when this page is closed. A market you cash out of is locked: the bot will not buy back in.")
+
+with sb.expander("🔧 Test Kalshi connection and orders"):
+    st.caption("Use these to see exactly what Kalshi says. The test order is 1 contract at 1¢ and cancels instantly, so it costs nothing.")
+    if st.button("Check balance and connection"):
+        try:
+            raw = kget("/portfolio/balance")
+            st.success(f"Connected. Kalshi shows ${fetch_balance_fresh():.2f} available.")
+            st.code(json.dumps(raw)[:300])
+            st.caption(f"API host: {BASE}")
+            st.caption(f"Open positions the bot sees: {len(fetch_positions())}")
+        except Exception as e:
+            st.error(f"Could not reach Kalshi: {str(e)[:250]}")
+    if st.button("Send test order (1 contract at 1¢, cannot fill)"):
+        try:
+            _a = (S.get("assets") or ["BTC"])[0]
+            _mk = get_open_markets(ASSETS[_a][0])
+            if not _mk:
+                st.warning("No open market to test on right now. Try again in a minute.")
+            else:
+                _res = place_order(_mk[0]["ticker"], "bid", 1, 0.01, "immediate_or_cancel")
+                st.success("Kalshi accepted the order format. Answer:")
+                st.code(json.dumps(_res)[:600])
+        except Exception as e:
+            st.error(f"Kalshi rejected it: {str(e)[:300]}")
 
 save_settings(S)
 
@@ -2318,81 +2410,329 @@ def card(d, now, poss):
     u, cf = round(d["adj"] * 100), d["conf"]
     cl = "HIGH" if cf >= 70 else "MEDIUM" if cf >= 45 else "LOW"
     c1, c2 = ("up" if d["pct"] >= 0 else "dn"), ("up" if d["chg5"] >= 0 else "dn")
-    chips = ("".join(chip(k, v) for k, v in d["votes"].items()) + f'<span class="chip" style="color:#9fb0d0">RSI {d["rsi"]:.0f}</span>')
-    ph = "".join(pos_html(p) for p in poss if p.get("asset") == a) or \
-         '<div class="cash">No open position · <b>nothing to cash out</b></div>'
+    chips = ("".join(chip(k, v) for k, v in d["votes"].items()) + f'<span class="chip" style="color:#9fb0d0">RSI {d["rsi"]:.0f}</span>'
+             f'<span class="chip" style="color:#9fb0d0">VOL {d["vr"]:.1f}x</span>')
+    ph = "".join(pos_html(p) for p in poss) or '<div class="cash">No open position · <b>nothing to cash out</b></div>'
     return "".join([
-        f'<div class="card"><div class="hdr"><span><span class="sym">{a}</span><span class="nm">{ASSETS[a][2]}</span></span>',
+        f'<div class="card"><div class="hdr"><span><span class="sym">{a}</span><span class="nm">{esc(ASSET_NAMES.get(a, ""))}</span></span>',
         f'<span class="pill">⏱ {secs // 60}:{secs % 60:02d}</span></div>',
-        f'<div class="banner {bc}">{bt}</div><div class="plan">{d["plan"]}</div>',
-        f'<div class="price">${d["spot"]:,.4f}</div>',
+        f'<div class="banner {bc}">{bt}</div><div class="plan">{esc(d["plan"])}</div>',
+        f'<div class="price">{px(d["spot"])}</div>',
         f'<div><span class="{c1}">{"▲" if d["pct"] >= 0 else "▼"} {d["pct"]:+.3f}% vs target</span> &nbsp; <span class="{c2}">{d["chg5"]:+.2f}% (5m)</span></div>',
-        f'<div class="bl"><span>Up vs Down</span><span>model prediction</span></div>',
-        f'<div class="tug"><div class="tu" style="width:{u}%">▲ UP {u}%</div><div class="td">DOWN {100-u}% ▼</div><div class="mid"></div></div>',
+        '<div class="bl"><span>Up vs Down</span><span>blend of model + Kalshi</span></div>',
+        f'<div class="tug"><div class="tu" style="width:{u}%">▲ UP {u}%</div><div class="td">DOWN {100 - u}% ▼</div><div class="mid"></div></div>',
         f'<div class="bl"><span>Confidence</span><span>{cl} · {cf:.0f}%</span></div>',
         f'<div class="cm"><i style="left:calc({cf:.0f}% - 3px)"></i></div>',
-        f'<div class="chips">{chips}</div>',
         brains_html(d),
+        f'<div class="chips">{chips}</div>',
         pat_html(d),
-        f'<div class="bl"><span>1-min price vs target</span><span>last 15 min</span></div>',
+        '<div class="bl"><span>1-min price vs target</span><span>last 15 min</span></div>',
         spark(d["closes"], color="#22c55e" if d["pct"] >= 0 else "#ef4444", mid=d["strike"]),
         f'<div class="bl"><span>UP % each minute</span><span>{len(d["hist"])} min</span></div>',
         spark(d["hist"], lo=0, hi=1, color="#60a5fa", mid=0.5),
         nxt_html(d),
-        f'<div class="grid"><div><div class="k">Kalshi target</div><div class="val gold">${d["strike"]:,.4f}</div></div>',
-        f'<div><div class="k">Edge after fees</div><div class="val {"up" if d["edge"] > 0 else "dn"}">{d["edge"]:+.1f}%</div></div></div>',
-        f'<div class="k">Kalshi says</div><div class="val">YES {d["mid"]*100:.0f}% / NO {100-d["mid"]*100:.0f}%</div>',
+        f'<div class="grid"><div><div class="k">Kalshi target</div><div class="val gold">{px(d["strike"])}</div></div>',
+        f'<div><div class="k">Edge after fees</div><div class="val {"up" if d["edge"] > 0 else "dn"}">{d["edge"] * 100:+.1f}%</div></div></div>',
+        f'<div class="k">Kalshi says</div><div class="val">YES {d["mid"] * 100:.0f}% / NO {100 - d["mid"] * 100:.0f}%</div>',
         ph,
-        f'<div class="tb"><div style="width:{min(secs/9,100):.0f}%"></div></div>',
-        f'<div class="foot"><span>{d["ticker"]}</span><span>{d["srcs"]}</span></div></div>'])
+        f'<div class="tb"><div style="width:{min(secs / 9, 100):.0f}%"></div></div>',
+        f'<div class="foot"><span>{esc(d["ticker"])}</span><span>{esc(" + ".join(d["srcs"]))}</span></div></div>'])
 
 
-def alert_html():
-    meta = get_snap("meta")[0] or {}
-    s = []
-    if meta.get("auto_trade"):
-        s.append('<div class="alert">🤖 AUTO TRADE ON · orders will be attempted</div>')
+ASSET_NAMES = {"BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "XRP", "DOGE": "Dogecoin"}
+
+
+def mem_usage():
+    try:
+        cur = int(open("/sys/fs/cgroup/memory.current").read())
+        mx = open("/sys/fs/cgroup/memory.max").read().strip()
+        return cur / 1e6, (None if mx == "max" else int(mx) / 1e6)
+    except Exception:
+        try:
+            import resource
+            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, None
+        except Exception:
+            return None, None
+
+
+def health_panel(now):
+    last_tick = float(meta_get("last_tick", 0) or 0)
+    age = now - last_tick if last_tick else None
+    if age is None:
+        st.warning("The engine has not finished a cycle yet. If this stays for more than a minute, "
+                   "the reason is listed here.")
+        for _at, _src, _msg in dbq("SELECT at, src, msg FROM elog ORDER BY id DESC LIMIT 3"):
+            st.caption(f"{_src}: {_msg}")
+    elif age > 60:
+        st.error(f"Engine has not run for {age:.0f}s. Check `fly logs`.")
+    rerr = meta_get("remote_error")
+    if remote_on() and rerr:
+        st.warning(f"Upstash is not working, so nothing is being backed up: {rerr}. Check the two secrets "
+                   "(name and value) and that you used the normal token, not the read-only one.")
+    if remote_on():
+        lb = float(meta_get("last_backup", 0) or 0)
+        persist = ("☁️ Settings and logs are backed up to Upstash"
+                   + (f" · last backup {now - lb:.0f}s ago" if lb else " · first backup pending"))
+        try:
+            owner = cached("lockowner", 300, lambda: remote_cmd(["GET", LOCK_KEY]))
+            if owner and str(owner) != MACHINE_ID:
+                st.warning("The engine is running on a DIFFERENT Fly machine than this page. You have more than "
+                           "one machine: delete the extras in the Fly dashboard (Machines) so settings you change "
+                           "here reach the engine.")
+        except Exception:
+            pass
+    elif os.path.ismount(os.path.dirname(DB_PATH)):
+        persist = "💾 Settings and logs are saved on the Fly volume"
     else:
-        s.append('<div class="alert red">👀 AUTO TRADE OFF · alerts only · no orders will be placed</div>')
-    err = meta.get("remote_error")
-    if err:
-        s.append(f'<div class="alert red">⚠️ Upstash: {esc(err)}</div>')
-    return "".join(s)
+        persist = ""
+        st.warning("Nothing is saved between restarts yet: settings and logs reset when the machine restarts. "
+                   "Add the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets (free Upstash database).")
+    try:
+        boots = [b for b in json.loads(meta_get("boots", "[]") or "[]") if now - b < 86400]
+    except Exception:
+        boots = []
+    used, cap = mem_usage()
+    memtxt = ""
+    if used is not None:
+        memtxt = f" · memory {used:.0f}" + (f" / {cap:.0f} MB" if cap else " MB")
+        if cap and used / cap > 0.85:
+            st.warning(f"Memory is almost full ({used:.0f} of {cap:.0f} MB). That is the usual cause of the machine "
+                       "restarting by itself. Set `memory = \"1gb\"` in fly.toml and redeploy.")
+    if len(boots) >= 4:
+        st.warning(f"The engine restarted {len(boots)} times in the last 24 hours. Look at Fly's dashboard events "
+                   "for out-of-memory kills or crashes (or many deploys).")
+    st.caption(f"Engine {'running' if age is not None and age <= 60 else 'not running'}"
+               + (f" · last cycle {age:.0f}s ago" if age is not None else "")
+               + f" · {len(boots)} start(s) in 24h{memtxt} · Discord calls "
+               + ("on" if webhook_url(S, "public") and S["discord_on"] else "off") + " / private "
+               + ("on" if webhook_url(S, "owner") and S["discord_on"] else "off")
+               + (f" · {persist}" if persist else ""))
+    srcs, _ = get_snap("sources")
+    if srcs:
+        parts = []
+        for name, v in sorted(srcs.items()):
+            parts.append(f"{'🟢' if v['ok'] else '🔴'} {name}" + (f" ({v['err'][:40]})" if v.get("err") and not v["ok"] else ""))
+        st.caption("Data sources: " + " · ".join(parts))
+    if S["src_coinglass"] and not env("COINGLASS_API_KEY"):
+        st.caption("CoinGlass is switched on but no COINGLASS_API_KEY secret is set, so it is skipped (it is a paid API).")
 
 
-def recent(n=10):
-    meta = get_snap("meta")[0] or {}
-    hist = meta.get("history") or []
-    if not hist:
-        return ""
-    rows = "".join(f"<tr><td>{esc(h['at'])}</td><td>{esc(h['asset'])}</td><td>{esc(h['state'])}</td>"
-                   f"<td>{esc(h.get('pnl',''))}</td><td>{esc(h.get('note',''))}</td></tr>"
-                   for h in hist[-n:][::-1])
-    return ('<div class="card"><div class="hdr"><span class="sym">Recent activity</span></div>'
-            '<table style="width:100%;font-size:.8rem;color:#9fb0d0;border-collapse:collapse">'
-            '<tr style="color:#7d8aa5;text-align:left"><th>At</th><th>Asset</th><th>State</th><th>P&L</th><th>Note</th></tr>'
-            f'{rows}</table></div>')
+# ---------------------------- dashboard ----------------------------
+@st.fragment(run_every=5)
+def dashboard():
+    now = time.time()
+    health_panel(now)
+
+    if S["auto_trade"]:
+        st.warning("AUTO TRADE IS ON: the bot is placing and closing real orders with your Kalshi money, "
+                   "even when this page is closed.")
+    else:
+        st.caption("Auto Trade is off: the bot only sends alerts and logs signals.")
+
+    positions, _ = get_snap("positions")
+    positions = positions or []
+    n, wins, avg = dbq("SELECT COUNT(*), COALESCE(SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END),0), "
+                       "COALESCE(AVG(pnl),0) FROM trades")[0]
+    bal = float(meta_get("balance", 0) or 0)
+    sk = skill_scores()
+    skill = f"{sk[0]:.3f} vs {sk[1]:.3f}" if sk and sk[2] >= 10 else "collecting…"
+    skill_s = (f"model vs Kalshi error · n={sk[2]}" if sk and sk[2] >= 10
+               else f"needs 10+ finished windows (have {sk[2] if sk else 0})")
+    today = daily_pnl_usd()
+    alerts = [f'{p["asset"]} {p["side"].upper()}' for p in positions if p.get("status")]
+    bar = f'<div class="alert red">💰 EXIT SIGNAL: {esc(", ".join(alerts))}</div>' if alerts else ""
+    nowdt = datetime.now(timezone.utc)
+    st.markdown(
+        f'<div class="top"><div><div class="title">⚡ Kalshi 15-Min Crypto Desk</div>'
+        f'<div class="sub">3 brains · multi-exchange prices · self-check · exits and alerts run on the server</div></div>'
+        f'<div class="live">● LIVE · {nowdt.strftime("%H:%M:%S")} UTC</div></div>{bar}'
+        f'<div class="stats"><div class="stat"><div class="l">Balance</div><div class="v">${bal:,.2f}</div>'
+        f'<div class="s">today ${today:+.2f} · cap -${S["daily_loss_cap"]:.2f}</div></div>'
+        f'<div class="stat"><div class="l">Win rate (bot trades)</div><div class="v">{(wins / n * 100) if n else 0:.0f}%</div>'
+        f'<div class="s">{int(wins)} W / {n - int(wins)} L · calls {call_record()[0]}/{call_record()[1]}</div></div>'
+        f'<div class="stat"><div class="l">Avg result / trade</div><div class="v">{avg * 100:+.1f}%</div></div>'
+        f'<div class="stat"><div class="l">Open positions</div><div class="v">{len(positions)}</div></div>'
+        f'<div class="stat"><div class="l">Skill check (lower = better)</div><div class="v">{skill}</div>'
+        f'<div class="s">{skill_s}</div></div></div>', unsafe_allow_html=True)
+    if S["pause_on_losses"] and losing_streak():
+        st.warning("Paused: the last 3 closed trades were losses. Use 'Resume trading' under Trade History.")
+
+    assets = S["assets"]
+    cols = st.columns(3)
+    for i, asset in enumerate(assets):
+        with cols[i % 3]:
+            d, at = get_snap(f"asset:{asset}")
+            if not d:
+                st.markdown(f'<div class="card"><div class="sym">{asset}</div><div class="sub">Waiting for the first cycle…</div></div>',
+                            unsafe_allow_html=True)
+                continue
+            mine = [p for p in positions if p.get("asset") == asset]
+            st.markdown(card(d, now, mine), unsafe_allow_html=True)
+            cs, _cat = get_snap(f"call:{asset}")
+            if cs and cs.get("state") in CALL_LABEL:
+                st.caption(f"Discord call right now: {CALL_LABEL[cs['state']][0]} {CALL_LABEL[cs['state']][1]}")
+            if "err" not in d:
+                logged = dbq("SELECT 1 FROM signals WHERE ticker=?", (d["ticker"],))
+                secs = max(0, d["close_ts"] - now)
+                if logged:
+                    st.caption("Logged for accuracy test ✓")
+                elif secs >= LOG_WINDOW[1]:
+                    st.caption(f"Will be logged in {secs - LOG_WINDOW[1]:.0f}s")
+                else:
+                    st.caption("Not logged (engine did not see this market in its window)")
+    try:
+        lo = json.loads(meta_get("last_order") or "null")
+    except Exception:
+        lo = None
+    if lo:
+        with st.expander(f"Last order sent to Kalshi · {datetime.fromtimestamp(lo['at']).strftime('%H:%M:%S')} · HTTP {lo['status']}"):
+            st.caption(f"{lo['ticker']} · {lo['side']} · {lo['count']} @ {lo['price']} · {lo['tif']}"
+                       + (" · reduce-only" if lo.get("reduce_only") else ""))
+            st.code(lo["body"])
+    errs = dbq("SELECT at, src, msg FROM elog ORDER BY id DESC LIMIT 8")
+    if errs:
+        with st.expander(f"Recent engine errors ({len(errs)})"):
+            for at, src, msg in errs:
+                st.caption(f"{datetime.fromtimestamp(at).strftime('%H:%M:%S')} · {src}: {msg}")
 
 
-# ---------------------------- UI render ----------------------------
-st.title("⚡ Kalshi 15-Min Desk")
-st.caption("Settlement-aware model · multi-exchange price · self-check · alerts only")
-st.markdown(alert_html(), unsafe_allow_html=True)
+dashboard()
 
-cols = st.columns(3)
-meta = get_snap("meta")[0] or {}
-if meta.get("engine_started"):
-    st.caption(f"Engine started {time.strftime('%H:%M:%S', time.localtime(meta['engine_started']))} · "
-               f"last tick {time.strftime('%H:%M:%S', time.localtime(meta.get('last_tick', time.time())))}")
-for i, asset in enumerate(S["assets"]):
-    d, at = get_snap(f"asset:{asset}")
-    if not d:
-        continue
-    poss = get_snap("positions")[0] or []
-    with cols[i % 3]:
-        st.markdown(card(d, at or time.time(), poss), unsafe_allow_html=True)
 
-st.markdown("---")
-st.caption("Alerts are sent by the background engine. Settings are saved to the database and used on the next cycle. "
-           "Auto Trade must be manually turned on for orders to be attempted.")
-st.markdown(recent(), unsafe_allow_html=True)
+def tradingview(symbol, height=440):
+    components.html(f"""
+    <div class="tradingview-widget-container">
+      <div id="tv_{abs(hash(symbol))}"></div>
+      <script src="https://s3.tradingview.com/tv.js"></script>
+      <script>
+        new TradingView.widget({{
+          "width": "100%", "height": {height}, "symbol": "{symbol}",
+          "interval": "1", "timezone": "Etc/UTC", "theme": "dark", "style": "1",
+          "locale": "en", "enable_publishing": false, "hide_top_toolbar": false,
+          "allow_symbol_change": false, "container_id": "tv_{abs(hash(symbol))}"
+        }});
+      </script>
+    </div>""", height=height + 10)
+
+
+def tv_gauge(symbol, height=440):
+    cfg = json.dumps({"interval": "1m", "width": "100%", "height": height, "symbol": symbol,
+                      "colorTheme": "dark", "isTransparent": True, "locale": "en"})
+    components.html(f"""<div class="tradingview-widget-container"><div class="tradingview-widget-container__widget"></div>
+<script src="https://s3.tradingview.com/external-embedding/embed-widget-technical-analysis.js" async>{cfg}</script></div>""",
+                    height=height + 10)
+
+
+if S["show_tv"] and S["assets"]:
+    st.divider()
+    st.subheader("TradingView")
+    for tab, a in zip(st.tabs(S["assets"]), S["assets"]):
+        with tab:
+            c1, c2 = st.columns([3, 1])
+            with c1:
+                tradingview(ASSETS[a][2])
+            with c2:
+                tv_gauge(ASSETS[a][2])
+
+st.divider()
+st.subheader("Trade History")
+if st.button("Resume trading after a pause"):
+    meta_set("pause_reset_id", dbq("SELECT COALESCE(MAX(id),0) FROM trades")[0][0])
+    st.rerun()
+rows = dbq("SELECT closed_at, ticker, side, entry_price, exit_price, pnl, status FROM trades ORDER BY id DESC LIMIT 40")
+if rows:
+    st.dataframe([{"closed": r[0][:19].replace("T", " "), "market": r[1], "side": r[2].upper(),
+                   "entry %": round((r[3] or 0) * 100, 1), "exit %": round((r[4] or 0) * 100, 1),
+                   "result %": round((r[5] or 0) * 100, 1), "how": r[6]} for r in rows])
+else:
+    st.write("No trades yet")
+
+st.divider()
+
+
+@st.fragment(run_every=30)
+def accuracy_panel():
+    st.subheader("Is the model actually accurate?")
+    total = dbq("SELECT COUNT(*) FROM signals")[0][0]
+    settled = dbq("SELECT COUNT(*) FROM signals WHERE result IS NOT NULL")[0][0]
+    need = S["proven_min"]
+    proven, _ = bot_proven(S)
+    st.progress(min(settled / need, 1.0), text=f"{settled} / {need} markets settled")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Logged", total)
+    c2.metric(f"Settled (counts toward {need})", settled)
+    c3.metric("Waiting to settle", total - settled)
+    st.caption(f"A market is logged when it has {LOG_WINDOW[0]}-{LOG_WINDOW[1]} seconds left. The engine does "
+               f"this on the server, so the page does not need to be open. "
+               f"Status: {'PROVEN' if proven else 'not proven yet'}")
+    last = dbq("SELECT ticker, logged_at FROM signals ORDER BY id DESC LIMIT 1")
+    st.caption(f"Last market logged: {last[0][0]} at {last[0][1][:19]} UTC" if last
+               else "Nothing logged yet. The first market is logged within about 15 minutes.")
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=25)).isoformat()
+    stale = dbq("SELECT COUNT(*) FROM signals WHERE result IS NULL AND logged_at < ?", (cutoff,))[0][0]
+    if stale:
+        st.warning(f"{stale} logged market(s) should have settled by now but Kalshi has not returned a result.")
+    note = meta_get("resolve_note")
+    if note:
+        st.caption(f"Last settlement check: {note}")
+
+    cs = call_stats()
+    if cs:
+        st.subheader("Would following the calls have made money?")
+        a1, a2, a3 = st.columns(3)
+        a1.metric("Calls right", f"{cs['wins']}/{cs['n']}", f"{cs['wins'] / cs['n'] * 100:.0f}% hit rate", delta_color="off")
+        a2.metric("Hit rate needed to break even", f"{cs['breakeven'] * 100:.0f}%",
+                  f"avg price paid {cs['avg_price'] * 100:.0f}%", delta_color="off")
+        a3.metric("If you bought 1 contract on every call", f"${cs['pnl']:+.2f}", "after fees",
+                  delta_color="normal" if cs["pnl"] >= 0 else "inverse")
+        if cs["kal_n"]:
+            st.write(f"On the same markets, simply copying Kalshi's favorite side was right "
+                     f"**{cs['kal_right']}/{cs['kal_n']}** ({cs['kal_right'] / cs['kal_n'] * 100:.0f}%). "
+                     + (f"When the bot disagreed with Kalshi it was right **{cs['dis_right']}/{cs['dis_n']}**."
+                        if cs["dis_n"] else "The bot never disagreed with Kalshi on these calls."))
+        if cs["buckets"]:
+            st.caption("Does higher confidence mean more wins? If not, the confidence number is not telling you anything.")
+            st.dataframe(cs["buckets"])
+
+    rows = dbq("SELECT model_up, mid, side, cost, would_trade, result, b_math, b_chart, b_flow "
+               "FROM signals WHERE result IS NOT NULL")
+    if not rows:
+        return
+    y = lambda r: 1.0 if r[5] == "yes" else 0.0
+    bm = sum((r[0] - y(r)) ** 2 for r in rows) / len(rows)
+    bk = sum((r[1] - y(r)) ** 2 for r in rows) / len(rows)
+    d1, d2 = st.columns(2)
+    d1.metric("All 3 brains combined (error, lower=better)", f"{bm:.3f}")
+    d2.metric("Kalshi price error", f"{bk:.3f}", "model beats market" if bm < bk else "market beats model",
+              delta_color="normal" if bm < bk else "inverse")
+    e1, e2, e3 = st.columns(3)
+    for col, (label, idx) in zip((e1, e2, e3), (("Math brain", 6), ("Chart brain", 7), ("Flow brain", 8))):
+        rr = [r for r in rows if r[idx] is not None]
+        col.metric(label, f"{sum((r[idx] - y(r)) ** 2 for r in rr) / len(rr):.3f}" if rr else "n/a",
+                   f"{len(rr)} markets" if rr else None, delta_color="off")
+    bmix = best_mix()
+    if bmix:
+        gain = bmix["kalshi"] - bmix["err"]
+        st.subheader("Best mix found in your own data")
+        st.write(f"Math {bmix['w_math']}% / Chart {bmix['w_chart']}% / Flow {bmix['w_flow']}% · "
+                 f"trust the model {bmix['trust']}% and Kalshi {100 - bmix['trust']}% → error **{bmix['err']:.3f}** "
+                 f"vs Kalshi alone **{bmix['kalshi']:.3f}** ({bmix['n']} markets).")
+        st.caption(("It beats Kalshi by a small margin, but this is fitted to past data, so expect less in real life. "
+                    if gain > 0.002 else
+                    "No mix of the three brains beats Kalshi's own price on these markets. ")
+                   + "Set the three brain-weight sliders to these numbers if you want to try it.")
+    ok_, tot_ = call_record()
+    st.write(f"The bot's BUY / SCALP calls: **{ok_}/{tot_}** correct")
+    hyp = [r for r in rows if r[4]]
+    if hyp:
+        pnl, wins = 0.0, 0
+        for r in hyp:
+            won = (r[2] == r[5])
+            wins += won
+            pnl += ((1 - r[3]) if won else -r[3]) - fee_pc(r[3], 1)
+        st.write(f"Signals the bot would have traded: {len(hyp)} | win rate {wins / len(hyp) * 100:.0f}% "
+                 f"| hypothetical PnL per 1 contract each: **${pnl:+.2f}**")
+
+
+accuracy_panel()
+st.caption("3 brains · Discord alerts · locks · Kelly · SAFE/SCALP · calibration")
