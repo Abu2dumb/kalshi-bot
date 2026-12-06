@@ -1281,6 +1281,23 @@ def webhook_url(S, channel="public"):
     return env("DISCORD_WEBHOOK_URL") or clean_val(S.get("discord_webhook") or "")
 
 
+def discord_fail_reason(S, channel):
+    """Plain-English reason a Discord test failed, from the setting and Discord's own answer."""
+    if not S.get("discord_on", True):
+        return "The 'Send Discord messages' switch is OFF. Turn it on."
+    if not webhook_url(S, channel):
+        return ("No webhook is set for this channel. Add the "
+                + ("DISCORD_OWNER_WEBHOOK_URL secret or paste it in the box above." if channel == "owner"
+                   else "DISCORD_WEBHOOK_URL secret or paste it in the box above."))
+    rows = dbq("SELECT msg FROM elog WHERE src='discord' ORDER BY id DESC LIMIT 1")
+    why = rows[0][0] if rows else "no answer from Discord"
+    if "404" in why or "Unknown Webhook" in why:
+        why += " → that webhook was deleted or the URL is wrong. Make a new one in Discord and replace the secret."
+    elif "401" in why:
+        why += " → the webhook token in the URL is wrong. Copy the full URL again."
+    return "Discord said: " + why
+
+
 def send_discord(S, text, important=False, channel="owner"):
     """channel='public' is the calls feed (can @everyone and shows the record footer);
     channel='owner' is your private channel (never pings). important=True for BUY / SCALP / CASH OUT / CUT LOSSES."""
@@ -2222,7 +2239,7 @@ if sb.button("Send test to the calls channel"):
     if send_discord(S, "✅ Test: the calls channel is working.", important=True, channel="public"):
         sb.success("Sent. Check your calls channel.")
     else:
-        sb.error("Could not send. Check the webhook URL and that messages are on.")
+        sb.error("Could not send. " + discord_fail_reason(S, "public"))
 
 sb.subheader("Private alerts (full detail, just for me)")
 S["owner_webhook"] = sb.text_input("Private channel webhook (or the DISCORD_OWNER_WEBHOOK_URL secret)",
@@ -2239,7 +2256,7 @@ if sb.button("Send test to my private channel"):
     if send_discord(S, "✅ Test: your private channel is working.", channel="owner"):
         sb.success("Sent. Check your private channel.")
     else:
-        sb.error("Could not send. Check the private webhook URL and that messages are on.")
+        sb.error("Could not send. " + discord_fail_reason(S, "owner"))
 
 sb.subheader("Assets")
 S["assets"] = sb.multiselect("Assets", list(ASSETS.keys()), default=[a for a in SV["assets"] if a in ASSETS])
