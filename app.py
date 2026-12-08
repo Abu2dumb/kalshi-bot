@@ -30,9 +30,6 @@ BASE = os.environ.get("KALSHI_BASE_URL", "https://api.elections.kalshi.com/trade
 API_PREFIX = "/trade-api/v2"
 DB_PATH = os.path.join(os.environ.get("DB_DIR", "/data"), "trades.db")
 
-# series ticker, Coinbase product, TradingView symbol
-# KXXRP15M is confirmed. KXDOGE15M is my best guess; if DOGE says "No open market",
-# check the real series ticker on kalshi.com and fix it here.
 ASSETS = {
     "BTC":  ("KXBTC15M",  "BTC-USD",  "COINBASE:BTCUSD"),
     "ETH":  ("KXETH15M",  "ETH-USD",  "COINBASE:ETHUSD"),
@@ -41,41 +38,31 @@ ASSETS = {
     "DOGE": ("KXDOGE15M", "DOGE-USD", "COINBASE:DOGEUSD"),
 }
 
-MIN_PRICE = 0.12          # never buy contracts cheaper than 12% (lottery tickets)
-SCALP_MAX_PRICE = 0.92    # never buy anything above this
-MAX_SECS = 680            # don't enter too early
-TICK_SECONDS = 5          # engine cycle
-LOG_WINDOW = (60, 300)    # a market is logged when it has between these many seconds left
+MIN_PRICE = 0.12
+SCALP_MAX_PRICE = 0.92
+MAX_SECS = 680
+TICK_SECONDS = 5
+LOG_WINDOW = (60, 300)
 
 DEFAULTS = {
     "auto_trade": True, "auto_on_boot": True,
-    # entry
     "min_edge": 2, "min_secs_left": 91, "safe_max_price": 85,
     "scalp_on": False, "scalp_tp": 6, "scalp_sl": 6,
-    # sizing
     "bankroll": 20.0, "kelly": 0.15, "max_stake_pct": 5,
     "bet_min": 1.0, "bet_max": 3.0, "fixed_bet": False, "max_contracts": 3,
     "daily_loss_cap": 3.0,
-    # safety / model
     "pause_on_losses": True, "follow_kalshi": True, "never_against": 74,
     "shrink": 70, "max_edge": 8, "proven_min": 40, "auto_trust": True,
     "max_spread": 5, "max_disagree": 25,
-    # three brains
     "brains_needed": 2, "w_math": 50, "w_chart": 25, "w_flow": 25,
-    # scale-in
     "max_entries": 2, "add_min_gain": 5,
-    # data sources
     "src_kraken": True, "src_binance": True, "src_tv": True, "src_coinglass": True, "max_src_gap": 0.4,
-    # exits
-    "take_profit": 20, "stop_loss": -10, "force_close": 40,
+    "take_profit": 20, "stop_loss": -10, "force_close": 40, "conf_sl_floor": 2,
     "flip_exit": 31, "profit_lock": 45, "min_hold": 20,
     "trail_on": True, "trail_start": 10, "trail_back": 6,
     "manage_manual": False, "manual_alerts": True,
-    # assets / display
     "assets": ["BTC", "ETH", "SOL"], "show_tv": False,
-    # discord
     "discord_on": True, "discord_webhook": "", "owner_webhook": "",
-    # public "calls only" feed (independent of the automated trader's edge / stop-loss settings)
     "calls_on": True, "call_every": 15, "call_conf": 60, "call_brains": 2, "call_min_secs": 90,
     "call_max_price": 85, "call_tp": 15, "call_sl": 10, "call_board": True,
     "call_grace": 60, "tz_hours": -5, "call_show_close": True,
@@ -87,7 +74,7 @@ DEFAULTS = {
 }
 
 # ---------------------------------------------------------------------
-# Database (one connection per code generation, guarded by a lock)
+# Database
 # ---------------------------------------------------------------------
 _conn = None
 _lock = threading.RLock()
@@ -153,7 +140,6 @@ def dbq(sql, args=(), commit=False):
 
 
 def elog(src, err):
-    """Keep the last ~100 errors so problems are visible on the page."""
     try:
         dbq("INSERT INTO elog (at, src, msg) VALUES (?,?,?)",
             (time.time(), src, str(err)[:300]), commit=True)
@@ -204,7 +190,7 @@ def save_settings(S):
 
 
 # ---------------------------------------------------------------------
-# Persistence without a Fly volume (Upstash Redis over HTTPS) + engine lock
+# Persistence
 # ---------------------------------------------------------------------
 MACHINE_ID = os.environ.get("FLY_MACHINE_ID", "local")
 ENGINE_ID = f"{MACHINE_ID}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
@@ -258,7 +244,6 @@ def load_state(blob):
 
 
 def remote_pull():
-    """Load the latest saved state from Upstash. Marks the remote as safe to write to."""
     global _remote_ready
     blob = remote_cmd(["GET", STATE_KEY])
     if blob:
@@ -267,7 +252,6 @@ def remote_pull():
 
 
 def remote_sync_start():
-    """Used by the page at startup: restore saved settings into an empty database."""
     global _remote_ready
     if not remote_on() or _remote_ready:
         return
@@ -283,8 +267,6 @@ def remote_sync_start():
 
 
 def maybe_push_backup(force=False):
-    """Save everything to Upstash whenever it changes (at most every 30s).
-    Never pushes before the remote state is known, so a failed restore cannot wipe the backup."""
     global _last_push_hash, _last_push_at
     if not remote_on() or not _remote_ready:
         return
@@ -309,10 +291,6 @@ _pulled_once, _remote_checked_at, _remote_ok = False, 0.0, True
 
 
 def claim_engine():
-    """Only one engine may run.
-    - On one machine: a lock in the local database decides between the engine process and the page's thread.
-    - Across machines (when Upstash is set): a lock keyed by machine id, refreshed once a minute, so Upstash
-      usage stays far below the free plan's 500K commands a month."""
     global _pulled_once, _remote_checked_at, _remote_ok
     now = time.time()
     owner, hb = meta_get("engine_owner"), float(meta_get("engine_hb", 0) or 0)
@@ -332,16 +310,16 @@ def claim_engine():
                 remote_cmd(["SET", LOCK_KEY, MACHINE_ID, "EX", 150])
                 _remote_ok = True
             else:
-                _remote_ok = False                  # another Fly machine owns the engine
+                _remote_ok = False
             if _remote_ok and not _pulled_once:
-                remote_pull()                       # start from the latest saved state
+                remote_pull()
                 _pulled_once = True
             if meta_get("remote_error"):
                 meta_set("remote_error", "")
         except Exception as e:
             elog("lock", e)
             meta_set("remote_error", str(e)[:200])
-            _remote_ok = True                       # Upstash broken: keep running, just no backups
+            _remote_ok = True
     return _remote_ok
 
 
@@ -362,7 +340,7 @@ def cached(key, ttl, fn):
 
 
 def block_ticker(ticker, reason):
-    verb = "INSERT OR REPLACE" if reason == "closed" else "INSERT OR IGNORE"   # 'closed' always wins
+    verb = "INSERT OR REPLACE" if reason == "closed" else "INSERT OR IGNORE"
     dbq(f"{verb} INTO blocked (ticker, reason, at) VALUES (?,?,?)",
         (ticker, reason, datetime.now(timezone.utc).isoformat()), commit=True)
 
@@ -376,9 +354,6 @@ def entries_made(ticker):
 
 
 def entry_block(ticker, S):
-    """Why this market can't be entered right now (None = allowed).
-    Closed markets are locked for good. A market we are in may get ONE more entry
-    (up to max_entries) only while the position is clearly winning, never to average down."""
     rows = dbq("SELECT reason FROM blocked WHERE ticker=?", (ticker,))
     if not rows:
         return None
@@ -386,7 +361,7 @@ def entry_block(ticker, S):
         return "already closed this market (no buying back in)"
     n = entries_made(ticker)
     if n == 0:
-        return "you already hold this market"          # manual position: never add to it
+        return "you already hold this market"
     if n >= int(S["max_entries"]):
         return f"already entered {n}x (max {S['max_entries']} per market)"
     h = dbq("SELECT seen, last_pnl FROM held WHERE ticker=?", (ticker,))
@@ -407,13 +382,11 @@ def should_alert(key, cooldown):
 
 
 def fee_pc(p, n=1):
-    """Kalshi taker fee per contract: 0.07*C*P*(1-P) rounded UP to the next cent per order."""
     n = max(1, int(n))
     return math.ceil(0.07 * n * p * (1 - p) * 100 - 1e-9) / 100.0 / n
 
 
 def cdf(x):
-    """Student-t (5 degrees of freedom) rescaled to unit variance. Exact closed form, no scipy needed."""
     th = math.atan(x * math.sqrt(5.0 / 3.0) / math.sqrt(5.0))
     c = math.cos(th)
     return 0.5 + (th + math.sin(th) * c * (1 + (2.0 / 3.0) * c * c)) / math.pi
@@ -451,8 +424,6 @@ def sigma_ps(closes):
 
 
 def settle_stat(spot, secs, ticks, close_ts):
-    """Kalshi settles on the average of the final 60 seconds vs the market's target
-    (floor_strike). Estimate that average and its uncertainty."""
     L = 60.0
     if secs > L + 25:
         return spot, secs * 0.62
@@ -562,7 +533,6 @@ def fetch_balance_fresh():
 
 
 def fetch_positions():
-    """Open positions. Kalshi returns position_fp: positive = YES contracts, negative = NO."""
     data = cached("pos", 4, lambda: kget("/portfolio/positions",
                                          {"count_filter": "position", "limit": 200}))
     out = []
@@ -585,7 +555,6 @@ def fetch_positions():
 
 
 def place_order(ticker, side, count, price, tif, reduce_only=False):
-    """V2 order. side 'bid' = buy YES, 'ask' = sell YES (selling YES == buying NO at 1-price)."""
     path = "/portfolio/events/orders"
     body = {
         "ticker": ticker, "side": side, "count": f"{count:.2f}", "price": f"{price:.4f}",
@@ -596,7 +565,7 @@ def place_order(ticker, side, count, price, tif, reduce_only=False):
         body["reduce_only"] = True
     r = requests.post(BASE + path, json=body,
                       headers=kalshi_headers("POST", API_PREFIX + path), timeout=12)
-    try:                                              # keep the last order + Kalshi's exact answer so it is visible on the page
+    try:
         meta_set("last_order", json.dumps({"at": time.time(), "ticker": ticker, "side": side, "count": body["count"],
                                            "price": body["price"], "tif": tif, "reduce_only": bool(reduce_only),
                                            "status": r.status_code, "body": r.text[:600]}))
@@ -608,7 +577,6 @@ def place_order(ticker, side, count, price, tif, reduce_only=False):
 
 
 def enter_order(ticker, side, n, ya, yb):
-    """Buy with an immediate-or-cancel order so nothing is left resting."""
     if side == "yes":
         if ya is None or ya >= 0.99:
             raise ValueError("no usable ask to buy into")
@@ -619,7 +587,6 @@ def enter_order(ticker, side, n, ya, yb):
 
 
 def close_order(ticker, side, n, yb, ya, slip):
-    """Sell by crossing the book, reduce-only so it can never flip the position."""
     if side == "yes":
         if yb is None:
             raise ValueError("no yes_bid to sell into")
@@ -632,13 +599,11 @@ def close_order(ticker, side, n, yb, ya, slip):
 
 
 # ---------------------------------------------------------------------
-# Market data. Prices: Coinbase + Kraken + Binance. Flow: Binance spot/futures (+ CoinGlass if you
-# have a key). Technical rating: TradingView's public scanner (unofficial, may stop working).
-# Every source is optional: a failing source is skipped and shown on the page, never fatal.
+# Market data
 # ---------------------------------------------------------------------
 KRAKEN = {"BTC": "XBTUSD", "ETH": "ETHUSD", "SOL": "SOLUSD", "XRP": "XRPUSD", "DOGE": "XDGUSD"}
 BINANCE = {"BTC": "BTCUSDT", "ETH": "ETHUSDT", "SOL": "SOLUSDT", "XRP": "XRPUSDT", "DOGE": "DOGEUSDT"}
-BINANCE_HOSTS = ["https://api.binance.com", "https://api.binance.us"]   # .com is blocked in the US
+BINANCE_HOSTS = ["https://api.binance.com", "https://api.binance.us"]
 UA = {"User-Agent": "Mozilla/5.0 (compatible; kalshi-bot)"}
 _bn_host = None
 _src_state = {}
@@ -652,7 +617,7 @@ def soft_ok(name):
 def soft_fail(name, e):
     st_ = _src_state.setdefault(name, {})
     st_["err"], st_["err_at"] = str(e)[:140], time.time()
-    if time.time() - st_.get("logged", 0) > 600:           # log each source's trouble at most every 10 min
+    if time.time() - st_.get("logged", 0) > 600:
         st_["logged"] = time.time()
         elog(name, e)
 
@@ -682,7 +647,6 @@ def clamp(x, lo, hi):
 
 
 def src_prices(asset, product, S):
-    """Latest price from each enabled exchange."""
     out = {}
     try:
         out["Coinbase"] = cached(("px", "cb", asset), 4, lambda: float(
@@ -710,7 +674,6 @@ def src_prices(asset, product, S):
 
 
 def get_candles(asset, product, S):
-    """1-minute closes + volumes + start time of the newest candle. Coinbase first, Binance as backup."""
     def cb():
         r = http_json(f"https://api.exchange.coinbase.com/products/{product}/candles", {"granularity": 60}, timeout=7)
         c = list(reversed(r[:120]))
@@ -728,8 +691,6 @@ def get_candles(asset, product, S):
 
 
 def coinglass_funding(asset):
-    """Average perpetual funding rate across exchanges (needs a paid COINGLASS_API_KEY). Untested schema:
-    anything unexpected just disables this source."""
     key = env("COINGLASS_API_KEY")
     if not key:
         return None
@@ -752,7 +713,7 @@ def coinglass_funding(asset):
         walk(j.get("data"))
         if not vals:
             raise RuntimeError("no funding_rate in response: " + str(j)[:100])
-        return sum(vals) / len(vals) / 100.0              # CoinGlass reports percent; use a fraction
+        return sum(vals) / len(vals) / 100.0
     try:
         v = cached(("cg", asset), 120, f)
         soft_ok("CoinGlass")
@@ -763,16 +724,15 @@ def coinglass_funding(asset):
 
 
 def flow_data(asset, S):
-    """Order-flow style inputs. Any missing piece stays None."""
     d = {"taker": None, "funding": None, "basis": None, "cg": None}
     if S.get("src_binance") and asset in BINANCE:
         try:
             k = cached(("bnk", asset), 20, lambda: binance_get(
                 "/api/v3/klines", {"symbol": BINANCE[asset], "interval": "1m", "limit": 12}))
-            last5 = k[-6:-1]                                  # five finished candles
+            last5 = k[-6:-1]
             vol = sum(float(x[5]) for x in last5)
             if vol > 0:
-                d["taker"] = sum(float(x[9]) for x in last5) / vol   # share of volume that was aggressive buying
+                d["taker"] = sum(float(x[9]) for x in last5) / vol
             soft_ok("Binance flow")
         except Exception as e:
             soft_fail("Binance flow", e)
@@ -792,7 +752,6 @@ def flow_data(asset, S):
 
 
 def tv_ratings(S, symbols):
-    """TradingView technical rating (-1 strong sell .. +1 strong buy) from its public scanner endpoint."""
     if not S.get("src_tv") or not symbols:
         return {}
 
@@ -827,7 +786,7 @@ def source_summary(S):
 
 
 # ---------------------------------------------------------------------
-# Technicals + chart patterns (Brain 2 inputs)
+# Technicals + chart patterns
 # ---------------------------------------------------------------------
 def technicals(closes):
     if len(closes) < 30:
@@ -952,9 +911,6 @@ def find_pattern(c):
 
 # ---------------------------------------------------------------------
 # The three brains
-#   1 MATH : distance to target, volatility, time left, 60-second settlement averaging
-#   2 CHART: EMA/RSI/MACD/momentum votes, chart patterns (volume-checked), TradingView rating
-#   3 FLOW : Binance taker buying, Binance-vs-others price lead, funding/basis (+CoinGlass funding)
 # ---------------------------------------------------------------------
 def brain_chart(votes, pat, vr, tv):
     s = (sum(votes.values()) / len(votes)) if votes else 0.0
@@ -966,7 +922,6 @@ def brain_chart(votes, pat, vr, tv):
 
 
 def bn_lead_bps(asset, px):
-    """How far Binance is above/below the other exchanges, relative to its own recent average."""
     others = [v for k, v in px.items() if k != "Binance"]
     if "Binance" not in px or not others:
         return None
@@ -989,7 +944,7 @@ def brain_flow(f, lead):
         n += 1
     fr = f["funding"] if f["funding"] is not None else f["cg"]
     if fr is not None:
-        sc += clamp(-fr / 0.0005, -1, 1) * 0.15          # very positive funding = crowded longs: fade
+        sc += clamp(-fr / 0.0005, -1, 1) * 0.15
         n += 1
     if f["basis"] is not None:
         sc += clamp(f["basis"] / 0.001, -1, 1) * 0.10
@@ -1002,7 +957,6 @@ def vote_of(p):
 
 
 def next_window(c, nm, secs):
-    """Display-only lean for the NEXT 15-minute window. Not used for trading."""
     try:
         r = rsi(c)
         e9, e21 = ema(c, 9)[-1], ema(c, 21)[-1]
@@ -1053,7 +1007,6 @@ _hist = {}
 
 
 def get_open_markets(series):
-    """Open markets for a series, soonest-closing first (cached a few seconds)."""
     def f():
         ms = kget("/markets", {"series_ticker": series, "status": "open", "limit": 20}).get("markets", [])
         now = time.time()
@@ -1062,7 +1015,6 @@ def get_open_markets(series):
 
 
 def skill_scores():
-    """(model error, Kalshi error, n) over settled signals, or None if there are none."""
     rows = dbq("SELECT model_up, mid, result FROM signals WHERE result IS NOT NULL")
     n = len(rows)
     if n == 0:
@@ -1108,7 +1060,6 @@ def analyse(asset, S, tv=None):
     del tb[:-450]
     secs = max(close_ts - now, 1)
 
-    # ---- the three brains ----
     sig = sigma_ps(closed)
     mu, vf = settle_stat(spot, secs, tb, close_ts)
     z = math.log(mu / strike) / math.sqrt(sig * sig * vf + 0.00018 ** 2)
@@ -1124,7 +1075,6 @@ def analyse(asset, S, tv=None):
     up = sum(wts[k] * v for k, v in avail.items()) / tot if tot > 0 else brains["math"]
     up = clamp(up, 0.035, 0.965)
 
-    # ---- blend with Kalshi's own price ----
     ya, yb = dollars(m, "yes_ask"), dollars(m, "yes_bid")
     if ya is not None and yb is not None:
         mid = (ya + yb) / 2
@@ -1133,7 +1083,7 @@ def analyse(asset, S, tv=None):
     model_w = 1 - S["shrink"] / 100.0
     sk = skill_scores()
     if S["auto_trust"] and sk and sk[2] >= S["proven_min"]:
-        model_w = clamp(0.5 + 10 * (sk[1] - sk[0]), 0.2, 0.8)   # trust the model more only if it has earned it
+        model_w = clamp(0.5 + 10 * (sk[1] - sk[0]), 0.2, 0.8)
     adj = model_w * up + (1 - model_w) * mid
 
     cost_yes = ya if ya is not None else mid
@@ -1146,7 +1096,6 @@ def analyse(asset, S, tv=None):
     cost = cost_yes if side == "yes" else cost_no
     ds = 1 if side == "yes" else -1
 
-    # ---- gates ----
     why = []
     min_secs = max(S["min_secs_left"], S["force_close"] + 15)
     if best < S["min_edge"] / 100.0:
@@ -1254,7 +1203,6 @@ def analyse(asset, S, tv=None):
 
 
 def size_for(S, d, bal):
-    """Fractional Kelly, then clamped into your min/max bet and max contracts."""
     c = d["cost"]
     p = d["adj"] if d["side"] == "yes" else 1 - d["adj"]
     f = max((p - c - fee_pc(c, 1)) / (1 - c), 0) if c < 1 else 0
@@ -1275,14 +1223,12 @@ def size_for(S, d, bal):
 # Discord
 # ---------------------------------------------------------------------
 def webhook_url(S, channel="public"):
-    """public = the calls-only channel for your server, owner = your private channel with all the detail."""
     if channel == "owner":
         return env("DISCORD_OWNER_WEBHOOK_URL") or clean_val(S.get("owner_webhook") or "")
     return env("DISCORD_WEBHOOK_URL") or clean_val(S.get("discord_webhook") or "")
 
 
 def discord_fail_reason(S, channel):
-    """Plain-English reason a Discord test failed, from the setting and Discord's own answer."""
     if not S.get("discord_on", True):
         return "The 'Send Discord messages' switch is OFF. Turn it on."
     if not webhook_url(S, channel):
@@ -1299,8 +1245,6 @@ def discord_fail_reason(S, channel):
 
 
 def send_discord(S, text, important=False, channel="owner"):
-    """channel='public' is the calls feed (can @everyone and shows the record footer);
-    channel='owner' is your private channel (never pings). important=True for BUY / SCALP / CASH OUT / CUT LOSSES."""
     url = webhook_url(S, channel)
     if not url or not S.get("discord_on", True):
         return False
@@ -1326,7 +1270,6 @@ def send_discord(S, text, important=False, channel="owner"):
 
 
 def board_update(S, lines):
-    """One 'Live calls' message that is EDITED in place every cycle (no spam, no new notification)."""
     url = webhook_url(S, "public")
     if not url or not S.get("discord_on", True):
         return False
@@ -1344,7 +1287,7 @@ def board_update(S, lines):
             if r.status_code != 404:
                 elog("discord board", f"{r.status_code}: {r.text[:100]}")
                 return False
-            meta_set("board_msg_id", "")             # the message was deleted: post a fresh one below
+            meta_set("board_msg_id", "")
         r = requests.post(url, params={"wait": "true"}, json=dict(payload, username="Kalshi Bot"), timeout=6)
         if r.status_code in (200, 204):
             try:
@@ -1372,15 +1315,12 @@ def side_label(side):
 
 
 def call_record():
-    """(correct, total) over every BUY/SCALP call whose market has settled."""
     r = dbq("SELECT COUNT(*), COALESCE(SUM(CASE WHEN side = result THEN 1 ELSE 0 END), 0) "
             "FROM calls WHERE result IS NOT NULL")[0]
     return int(r[1]), int(r[0])
 
 
 def best_mix(min_rows=50):
-    """Search brain weights and how much to trust the model vs Kalshi, on settled markets.
-    Fitted to past data, so treat the result as a hint, not a promise."""
     rows = dbq("SELECT b_math, b_chart, b_flow, mid, result FROM signals "
                "WHERE result IS NOT NULL AND b_math IS NOT NULL AND mid IS NOT NULL")
     if len(rows) < min_rows:
@@ -1408,7 +1348,6 @@ def best_mix(min_rows=50):
 
 
 def call_stats():
-    """Honest scorecard for the calls. Accuracy alone is not profit: what matters is the price paid."""
     rows = dbq("SELECT side, price, result, conf, kmid FROM calls WHERE result IS NOT NULL")
     n = len(rows)
     if not n:
@@ -1417,7 +1356,7 @@ def call_stats():
     pnl = sum(((1 - r[1]) if r[0] == r[2] else -r[1]) - fee_pc(r[1], 1) for r in rows)
     kal = [r for r in rows if r[4] is not None]
     kal_right = sum(1 for r in kal if (r[4] >= 0.5) == (r[2] == "yes"))
-    dis = [r for r in kal if (r[4] >= 0.5) != (r[0] == "yes")]       # the bot picked the side Kalshi did NOT favor
+    dis = [r for r in kal if (r[4] >= 0.5) != (r[0] == "yes")]
     buckets = []
     for lo, hi, label in ((0.0, 0.60, "under 60%"), (0.60, 0.65, "60-65%"), (0.65, 0.70, "65-70%"),
                           (0.70, 0.80, "70-80%"), (0.80, 1.01, "80%+")):
@@ -1495,7 +1434,6 @@ def msg_exit(S, kind, pos):
 
 
 def msg_result(call, result, details=False):
-    """Big 🤝 for a winning call, big 🤬 for a losing one (a line starting with '# ' is a big heading)."""
     won = call["side"] == result
     extra = (f" · {arrow(call['side'])} {dir_word(call['side'])} at {call['price'] * 100:.0f}%, "
              f"settled {result.upper()}") if details else ""
@@ -1504,19 +1442,16 @@ def msg_result(call, result, details=False):
 
 CALL_LABEL = {"UP": ("⬆️", "UP"), "DOWN": ("⬇️", "DOWN"), "WAIT": ("✋", "WAIT"), "HOLD": ("✋", "HOLD"),
               "CASH": ("💲", "CASH OUT"), "CUT": ("⚠️", "CUT LOSSES")}
-CALL_KALSHI_LOCK = 0.75          # never call against Kalshi when it is at least this sure
+CALL_KALSHI_LOCK = 0.75
 CLOSED_NOTE = " (call closed: no new call this market)"
 
 
 def fmt_close(S, close_ts):
-    """Closing time of the 15-minute market in the server's time zone (tz_hours from UTC)."""
     dt = datetime.fromtimestamp(close_ts, timezone.utc) + timedelta(hours=float(S.get("tz_hours", -5)))
     return dt.strftime("%I:%M %p").lstrip("0")
 
 
 def call_line(asset, state, extra="", p=None, close=None):
-    """p = the bot's chance (0-1) that the market ends UP, shown as ▲72% ▼28%.
-    close = when this 15-minute market ends, so nobody mixes up two different markets."""
     e, w = CALL_LABEL[state]
     pct = ""
     if p is not None:
@@ -1538,7 +1473,7 @@ def msg_hold(S, pos):
 
 
 # ---------------------------------------------------------------------
-# Positions: exits, alerts, locks, trade log
+# Positions
 # ---------------------------------------------------------------------
 HELD_COLS = ["ticker", "asset", "side", "count", "entry", "mode", "last_pnl", "last_cur",
              "opened_at", "seen", "exit_reason", "attempts", "peak", "manual"]
@@ -1582,6 +1517,16 @@ def decide_exit(S, pos, secs_left, mode, held_for, my_prob):
         return "TRAIL"
     if pnl <= S["stop_loss"] / 100.0:
         return "SL"
+    # Confidence-aware stop: the less the bot believes it wins, the tighter the stop.
+    # At full confidence the stop is your normal stop_loss; as win chance falls it tightens
+    # toward conf_sl_floor. Fires immediately (does not wait for min_hold).
+    if my_prob is not None:
+        span = max(S["profit_lock"] / 100.0 - S["flip_exit"] / 100.0, 1e-6)
+        conf = clamp((my_prob - S["flip_exit"] / 100.0) / span, 0.0, 1.0)
+        floor = S["conf_sl_floor"] / 100.0
+        conf_stop = -(floor + conf * (abs(S["stop_loss"] / 100.0) - floor))
+        if pnl <= conf_stop:
+            return "SL"
     if my_prob is not None and held_for >= S["min_hold"]:
         if pnl > 0 and my_prob < S["profit_lock"] / 100.0:
             return "LOCK"
@@ -1598,7 +1543,7 @@ def handle_positions(S, positions, A):
     for p in positions:
         t = p["ticker"]
         seen_now.add(t)
-        block_ticker(t, "held")                      # never add to a market we already hold
+        block_ticker(t, "held")
         row = held.get(t)
         try:
             m = get_market(t)
@@ -1615,7 +1560,7 @@ def handle_positions(S, positions, A):
         entry = p["entry"] or (row["entry"] if row and row["entry"] else None)
         mode = row["mode"] if row else "SAFE"
         opened = row["opened_at"] if row else now
-        manual = bool(row["manual"]) if row else (entries_made(t) == 0)   # not opened by the bot
+        manual = bool(row["manual"]) if row else (entries_made(t) == 0)
         asset = (row["asset"] if row else None) or asset_from_ticker(t) or "?"
         pnl = (current - entry) / entry if entry else 0.0
         diff = (current - entry) if entry else 0.0
@@ -1650,7 +1595,7 @@ def handle_positions(S, positions, A):
                      "manual": 1 if manual else 0})
 
         if manual and not S.get("manual_alerts", True):
-            pass                                     # alerts for hand-placed trades are switched off
+            pass
         elif status:
             kind = exit_kind(status, pnl)
             if S["alert_cash" if kind == "CASH" else "alert_cut"] and should_alert(f"{t}|{kind}", 90):
@@ -1659,19 +1604,18 @@ def handle_positions(S, positions, A):
             send_discord(S, msg_hold(S, pos))
         snap_positions.append(pos)
 
-    # Positions that disappeared: closed by the bot, closed by you, or settled.
     for t, row in held.items():
         if t in seen_now:
             continue
         if not row["seen"]:
-            if now - row["opened_at"] > 25:          # entry order never filled
+            if now - row["opened_at"] > 25:
                 dbq("DELETE FROM held WHERE ticker=?", (t,), commit=True)
                 elog("entry", f"{t}: order did not fill")
                 if S["alert_buy"]:
                     send_discord(S, f"⚠️ The buy on `{t}` did not fill (price moved). No position was opened.",
                                  important=True)
             continue
-        if row.get("manual"):                        # your own trade: just stop tracking it, don't log it as the bot's
+        if row.get("manual"):
             dbq("DELETE FROM held WHERE ticker=?", (t,), commit=True)
             block_ticker(t, "closed")
             continue
@@ -1680,22 +1624,22 @@ def handle_positions(S, positions, A):
             mk = get_market(t, fresh=True)
         except Exception as e:
             elog(f"finalize {t}", e)
-            continue                                 # can't tell what happened yet: try again next cycle
+            continue
         result = mk.get("result")
         closed_ts = parse_ts(mk["close_time"]) if mk.get("close_time") else 0
         closed = bool(closed_ts) and closed_ts <= now
-        if closed and result in ("yes", "no"):       # it ran to expiry: use the real settlement
+        if closed and result in ("yes", "no"):
             exit_p = 1.0 if row["side"] == result else 0.0
             pnl = ((exit_p - entry) / entry) if entry else 0.0
             status = "SETTLED"
         elif closed and now - closed_ts < 600:
-            continue                                 # waiting for Kalshi to publish the result
-        elif row["exit_reason"]:                     # sold before the market closed
+            continue
+        elif row["exit_reason"]:
             status, exit_p, pnl = row["exit_reason"], row["last_cur"], row["last_pnl"]
         else:
             status, exit_p, pnl = "MANUAL", row["last_cur"], row["last_pnl"]
         log_trade(t, row["asset"], row["side"], entry, exit_p, row["count"], pnl or 0.0, status)
-        block_ticker(t, "closed")                    # never buy back into a market we left
+        block_ticker(t, "closed")
         dbq("DELETE FROM held WHERE ticker=?", (t,), commit=True)
 
     put_snap("positions", snap_positions)
@@ -1718,7 +1662,6 @@ _last_resolve = 0.0
 
 
 def announce_results(S):
-    """Send 🤝 / 🤬 once per settled call. Calls older than 2 hours are scored silently."""
     cut = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
     for t, side, price, asset, made_at, result in dbq(
             "SELECT ticker, side, price, asset, made_at, result FROM calls "
@@ -1727,7 +1670,7 @@ def announce_results(S):
             sent_ok = send_discord(S, msg_result({"side": side, "price": price, "asset": asset}, result,
                                                  S.get("call_details", False)), channel="public")
             if not sent_ok and webhook_url(S) and S.get("discord_on", True):
-                continue                              # Discord hiccup: try again next cycle
+                continue
         dbq("UPDATE calls SET announced=1 WHERE ticker=?", (t,), commit=True)
 
 
@@ -1757,17 +1700,12 @@ def resolve_signals(S=None):
 
 
 # ---------------------------------------------------------------------
-# One engine cycle
-# ---------------------------------------------------------------------
-# ---------------------------------------------------------------------
-# The calls feed for your Discord server. It has its OWN settings (confidence, brains, time, price,
-# cash-out and cut-loss levels) and ignores the automated trader's edge / stop-loss / bet settings.
+# Calls feed
 # ---------------------------------------------------------------------
 _last_call_cycle = 0.0
 
 
 def caller_new(S, d):
-    """(side, cost) if the bot would call UP/DOWN on this market right now, else None."""
     p = d["adj"]
     side = "yes" if p >= 0.5 else "no"
     ya, yb = d["yes_ask"], d["yes_bid"]
@@ -1787,9 +1725,6 @@ def caller_new(S, d):
 
 
 def caller_exit(S, side, entry, peak, d, age=10 ** 6):
-    """HOLD / CASH / CUT for a call we gave out. Returns (action, pnl, new_peak).
-    CASH uses the price you could really sell at (bid). CUT LOSSES uses the middle price, so the normal gap
-    between buy and sell price does not look like a loss, and never fires in the first `call_grace` seconds."""
     ya, yb = d["yes_ask"], d["yes_bid"]
     if side == "yes":
         bid, ask = yb, ya
@@ -1807,7 +1742,7 @@ def caller_exit(S, side, entry, peak, d, age=10 ** 6):
     settled_in = age >= S.get("call_grace", 60)
     if bid >= 0.95 or pnl >= S["call_tp"] / 100.0:
         return "CASH", pnl, peak
-    if peak >= entry + 0.10 and peak - bid >= 0.06:          # price fell back from its high
+    if peak >= entry + 0.10 and peak - bid >= 0.06:
         return "CASH", pnl, peak
     if settled_in and pnl_mid <= -S["call_sl"] / 100.0:
         return "CUT", pnl, peak
@@ -1875,7 +1810,7 @@ def caller_cycle(S, A):
                         if S.get("call_msg_hold") and should_alert(f"{t}|CALLHOLD", S["hold_every"]):
                             send_discord(S, call_line(asset, "HOLD", extra, pp, cl), channel="public")
                 else:
-                    extra = CLOSED_NOTE                      # already cashed out / cut: no new call this market
+                    extra = CLOSED_NOTE
         put_snap(f"call:{asset}", {"state": state, "at": time.time()})
         lines.append(call_line(asset, state, extra, pp, cl))
     if S.get("call_board", True) and lines:
@@ -1890,7 +1825,7 @@ def try_enter(S, d, bal):
     n_prev = entries_made(t)
     need = n * min(0.99, d["cost"] + 0.01) + 0.05
     try:
-        real_bal = fetch_balance_fresh()             # what Kalshi says right now, not the 15-second cache
+        real_bal = fetch_balance_fresh()
     except Exception as e:
         real_bal = None
         elog(f"balance check {t}", e)
@@ -1901,7 +1836,7 @@ def try_enter(S, d, bal):
             send_discord(S, f"⚠️ Buy skipped: Kalshi shows ${real_bal:.2f} available, the order needs about ${need:.2f}.")
         return 0.0
     block_ticker(t, "entered")
-    meta_set(f"ent|{t}", n_prev + 1)                 # each slot is tried once, even if the order fails
+    meta_set(f"ent|{t}", n_prev + 1)
     try:
         enter_order(t, d["side"], n, d["yes_ask"], d["yes_bid"])
     except Exception as e:
@@ -1911,15 +1846,14 @@ def try_enter(S, d, bal):
                     "and that the money is in the main (not demo) account.") if "insufficient" in str(e).lower() else ""
             send_discord(S, f"⚠️ Buy failed on `{t}`: {str(e)[:220]}{hint}", important=True)
         return 0.0
-    if n_prev == 0:                                  # brand-new position: start tracking it
+    if n_prev == 0:
         upsert_held({"ticker": t, "asset": d["asset"], "side": d["side"], "count": n, "entry": d["cost"],
                      "mode": d["mode"], "last_pnl": 0.0, "last_cur": d["cost"], "opened_at": time.time(),
                      "seen": 0, "exit_reason": None, "attempts": 0, "peak": d["cost"], "manual": 0})
-    return n * d["cost"]                             # cash committed, so later assets see less balance
+    return n * d["cost"]
 
 
 def prune_old():
-    """Keep the database (and its Upstash backup) small."""
     cut = lambda days: (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     dbq("DELETE FROM signals WHERE logged_at < ?", (cut(30),), commit=True)
     dbq("DELETE FROM calls WHERE made_at < ?", (cut(60),), commit=True)
@@ -1963,7 +1897,7 @@ def engine_tick():
     except Exception as e:
         elog("positions", e)
         positions = None
-    if positions is not None:                        # never treat a failed fetch as "all closed"
+    if positions is not None:
         try:
             handle_positions(S, positions, A)
         except Exception as e:
@@ -1975,7 +1909,7 @@ def engine_tick():
         t = d["ticker"]
         try:
             if entry_block(t, S):
-                continue                              # closed, held, or out of entries for this market
+                continue
             if d["should_trade"]:
                 n, _ = size_for(S, d, bal)
                 n_prev = entries_made(t)
@@ -2012,10 +1946,10 @@ def engine_tick():
 
 def worker_loop():
     if not claim_engine():
-        return                                      # another engine owns it: stay on standby
+        return
     time.sleep(2)
     if not claim_engine():
-        return                                      # lost a start-up race
+        return
     meta_set("engine_started", time.time())
     try:
         boots = json.loads(meta_get("boots", "[]") or "[]")
@@ -2047,7 +1981,6 @@ def worker_loop():
 
 
 def engine_forever():
-    """Run the engine; if another copy owns it, wait and take over if that one dies."""
     while True:
         try:
             worker_loop()
@@ -2056,7 +1989,6 @@ def engine_forever():
         time.sleep(15)
 
 
-# Started from start.sh as a separate process so the engine runs even if nobody opens the page.
 if __name__ == "__main__" and os.environ.get("RUN_ENGINE_ONLY") == "1":
     engine_forever()
 
@@ -2198,6 +2130,7 @@ S["max_src_gap"] = sb.slider("No calls if exchange prices differ by more than (%
 sb.subheader("Exits")
 S["take_profit"] = sb.slider("Take Profit %", 8, 30, _i("take_profit"))
 S["stop_loss"] = sb.slider("Stop Loss %", -20, -5, _i("stop_loss"))
+S["conf_sl_floor"] = sb.slider("Tighten stop to this % when confidence is lowest", 1, 10, _i("conf_sl_floor"))
 S["force_close"] = sb.slider("Force close under (seconds)", 20, 60, _i("force_close"))
 S["flip_exit"] = sb.slider("Exit if my side's win chance drops below %", 25, 50, _i("flip_exit"))
 S["profit_lock"] = sb.slider("Lock profit if my side's win chance below %", 40, 60, _i("profit_lock"))
@@ -2374,7 +2307,7 @@ def nxt_html(d):
     elif n["listed"]:
         kal = "Kalshi next market listed, no price yet"
     else:
-        kal = "Kalshi hasn’t listed the next market yet"
+        kal = "Kalshi hasn't listed the next market yet"
     return "".join([
         '<div style="margin-top:12px;border:1px dashed #3b4a6b;border-radius:12px;padding:10px">',
         f'<div class="bl" style="margin:0 0 6px"><span>🔮 Next window outlook</span><span>opens in {s // 60}:{s % 60:02d}</span></div>',
@@ -2486,6 +2419,7 @@ def health_panel(now):
     if remote_on() and rerr:
         st.warning(f"Upstash is not working, so nothing is being backed up: {rerr}. Check the two secrets "
                    "(name and value) and that you used the normal token, not the read-only one.")
+    persist = ""
     if remote_on():
         lb = float(meta_get("last_backup", 0) or 0)
         persist = ("☁️ Settings and logs are backed up to Upstash"
@@ -2501,7 +2435,6 @@ def health_panel(now):
     elif os.path.ismount(os.path.dirname(DB_PATH)):
         persist = "💾 Settings and logs are saved on the Fly volume"
     else:
-        persist = ""
         st.warning("Nothing is saved between restarts yet: settings and logs reset when the machine restarts. "
                    "Add the UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN secrets (free Upstash database).")
     try:
