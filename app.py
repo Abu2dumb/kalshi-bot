@@ -1190,6 +1190,7 @@ def analyse(asset, S, tv=None):
     srcs = list(px) + [k for k, v in (("Binance flow", fd["taker"]), ("Binance futures", fd["funding"]),
                                       ("CoinGlass", fd["cg"]), ("TradingView", (tv or {}).get(tvsym)))
                        if v is not None]
+    settle_up = cdf(z)      # P(settles UP) from the 60-second-average model, NOT the blended current lean
     return {
         "asset": asset, "ticker": ticker, "spot": spot, "strike": strike, "close_ts": close_ts,
         "secs": secs, "pct": pct, "chg5": (spot / allc[-6] - 1) * 100,
@@ -1198,7 +1199,7 @@ def analyse(asset, S, tv=None):
         "brains": brains, "bvotes": bvotes, "agree_n": agree_n, "avail_n": len(avail), "need": need,
         "votes": votes, "rsi": rsi_v, "vr": vr, "pat": pat, "nxt": nxt, "conf": conf, "z": z,
         "closes": allc[-15:], "hist": [x[1] for x in h], "srcs": srcs,
-        "model_w": model_w,
+        "model_w": model_w, "settle_up": settle_up,
     }
 
 
@@ -1405,9 +1406,9 @@ def msg_wait(S, d):
 
 
 REASONS = {
-    "TP": "take-profit target hit", "LOCK": "model now says it ends against you, lock the profit",
+    "TP": "take-profit target hit", "LOCK": "settlement model flipped, lock the profit",
     "TIME": "market is about to close", "SL": "stop-loss hit",
-    "FLIP": "model flipped against your side", "SCALP-TP": "scalp target hit",
+    "FLIP": "settlement model flipped against your side", "SCALP-TP": "scalp target hit",
     "SCALP-SL": "scalp stop hit",
     "TRAIL": "trailing stop: price fell back from its high, lock the gain",
 }
@@ -1464,8 +1465,9 @@ def call_line(asset, state, extra="", p=None, close=None):
 def msg_hold(S, pos):
     wc = ""
     if pos.get("my_prob") is not None:
-        flip = (1 - pos["my_prob"]) * 100
-        wc = f" · win chance {pos['my_prob'] * 100:.0f}% · flip chance {flip:.0f}%" + (" ⚠️ watch closely" if flip >= 30 else "")
+        flip = (1 - (pos.get("settle_prob") or pos["my_prob"])) * 100
+        wc = f" · settle {pos.get('settle_prob', pos['my_prob']) * 100:.0f}%" if pos.get("settle_prob") is not None else ""
+        wc += f" · win chance {pos['my_prob'] * 100:.0f}% · flip chance {flip:.0f}%" + (" ⚠️ watch closely" if flip >= 30 else "")
     ent = f" (bought at {pos['entry'] * 100:.0f}%)" if pos.get("entry") else ""
     mine = " (your trade)" if pos.get("manual") else ""
     return (f"✋ **HOLD {pos['side'].upper()} · {pos['asset']}**{mine}: {pos['pnl'] * 100:+.1f}% "
@@ -1496,7 +1498,10 @@ def log_trade(ticker, asset, side, entry, exit_p, count, pnl, status):
         (ticker, asset, side, entry, exit_p, count, pnl, status, now, now), commit=True)
 
 
-def decide_exit(S, pos, secs_left, mode, held_for, my_prob):
+def decide_exit(S, pos, secs_left, mode, held_for, my_prob, settle_prob=None):
+    """my_prob     = current blended lean (what the market is doing right now)
+       settle_prob = P(settles on my side), from the 60-second-average model (where it will END)
+    Exits key off settle_prob, not my_prob. Price drawdown alone only triggers the hard stop."""
     pnl, diff = pos["pnl"], pos["diff"]
     have_entry = pos["entry"] is not None
     if secs_left < S["force_close"]:
@@ -1515,22 +1520,16 @@ def decide_exit(S, pos, secs_left, mode, held_for, my_prob):
             and pos["peak"] >= pos["entry"] + S["trail_start"] / 100.0
             and pos["peak"] - pos["current"] >= S["trail_back"] / 100.0):
         return "TRAIL"
+    # Hard stop is now only a disaster brake.
     if pnl <= S["stop_loss"] / 100.0:
         return "SL"
-    # Confidence-aware stop: the less the bot believes it wins, the tighter the stop.
-    # At full confidence the stop is your normal stop_loss; as win chance falls it tightens
-    # toward conf_sl_floor. Fires immediately (does not wait for min_hold).
-    if my_prob is not None:
-        span = max(S["profit_lock"] / 100.0 - S["flip_exit"] / 100.0, 1e-6)
-        conf = clamp((my_prob - S["flip_exit"] / 100.0) / span, 0.0, 1.0)
+    # Settlement-probability exits: only when the model says it will SETTLE against us.
+    sp = settle_prob if settle_prob is not None else my_prob
+    if sp is not None and held_for >= S["min_hold"]:
         floor = S["conf_sl_floor"] / 100.0
-        conf_stop = -(floor + conf * (abs(S["stop_loss"] / 100.0) - floor))
-        if pnl <= conf_stop:
-            return "SL"
-    if my_prob is not None and held_for >= S["min_hold"]:
-        if pnl > 0 and my_prob < S["profit_lock"] / 100.0:
+        if pnl > 0 and sp < S["profit_lock"] / 100.0:
             return "LOCK"
-        if pnl <= 0 and my_prob < S["flip_exit"] / 100.0:
+        if sp < max(S["flip_exit"] / 100.0, floor):
             return "FLIP"
     return None
 
@@ -1567,15 +1566,20 @@ def handle_positions(S, positions, A):
 
         d = A.get(asset)
         my_prob = None
+        settle_prob = None
         if d and d.get("ticker") == t:
             my_prob = d["up"] if side == "yes" else 1 - d["up"]
+            su = d.get("settle_up")
+            if su is not None:
+                settle_prob = su if side == "yes" else 1 - su
 
         peak = max((row["peak"] if row and row["peak"] else current), current)
         pos = {"ticker": t, "asset": asset, "side": side, "count": n, "entry": entry,
                "current": current, "pnl": pnl, "diff": diff, "my_prob": my_prob,
+               "settle_prob": settle_prob,
                "flip": (1 - my_prob) if my_prob is not None else None,
                "secs_left": secs_left, "mode": mode, "status": None, "peak": peak, "manual": manual}
-        status = decide_exit(S, pos, secs_left, mode, now - opened, my_prob)
+        status = decide_exit(S, pos, secs_left, mode, now - opened, my_prob, settle_prob)
         pos["status"] = status
 
         attempts = row["attempts"] if row else 0
@@ -1725,6 +1729,8 @@ def caller_new(S, d):
 
 
 def caller_exit(S, side, entry, peak, d, age=10 ** 6):
+    """CASH on target/richness; CUT only when the settlement model flips against us.
+    No momentum cuts (flip chance / pnl_mid / late-window price drops) — those cut winners."""
     ya, yb = d["yes_ask"], d["yes_bid"]
     if side == "yes":
         bid, ask = yb, ya
@@ -1733,30 +1739,20 @@ def caller_exit(S, side, entry, peak, d, age=10 ** 6):
         ask = (1 - yb) if yb is not None else None
     if bid is None or not entry:
         return "HOLD", 0.0, peak
-    mid_side = (bid + ask) / 2 if ask is not None else bid
     peak = max(peak or bid, bid)
     pnl = (bid - entry) / entry
-    pnl_mid = (mid_side - entry) / entry
-    p_side = d["adj"] if side == "yes" else 1 - d["adj"]
-    flip, secs = 1 - p_side, d["secs"]
+    sp_up = d.get("settle_up")
+    sp = (sp_up if side == "yes" else (1 - sp_up)) if sp_up is not None else None
     settled_in = age >= S.get("call_grace", 60)
     if bid >= 0.95 or pnl >= S["call_tp"] / 100.0:
         return "CASH", pnl, peak
     if peak >= entry + 0.10 and peak - bid >= 0.06:
         return "CASH", pnl, peak
-    if settled_in and pnl_mid <= -S["call_sl"] / 100.0:
-        return "CUT", pnl, peak
-    if flip >= 0.60:
-        if pnl > 0:
-            return "CASH", pnl, peak
-        if settled_in:
+    if sp is not None and settled_in:
+        if sp < 0.35:
             return "CUT", pnl, peak
-    if flip >= 0.50 and pnl > 0:
-        return "CASH", pnl, peak
-    if secs < 60 and pnl > 0 and p_side < 0.85:
-        return "CASH", pnl, peak
-    if secs < 45 and pnl_mid <= 0 and p_side < 0.5 and bid > 0.05:
-        return "CUT", pnl, peak
+        if sp >= 0.80 and pnl > 0 and bid >= 0.80:
+            return "CASH", pnl, peak
     return "HOLD", pnl, peak
 
 
